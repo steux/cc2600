@@ -1,3 +1,7 @@
+v0.4.6 (12/08/2026) :
+    - FIXME: Functions order inconsistency
+	- FIMXE: Border effect on successive functions compilation
+
 v0.4.5 (03/01/2024) :
     - Applied Clippy on the code 
 
