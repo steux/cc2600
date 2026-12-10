@@ -28,7 +28,7 @@ cc2600 is implemented in the Rust programming language, a touch of modernity for
 
 
 - Produces DASM compatible code ([DASM](https://github.com/dasm-assembler/dasm) is required as a second stage compiler) 
-- Native Atari F4, F6 and F8, 3E (lots of RAM!), DPC and DPC+ bankswitching schemes support
+- Native Atari F4, F6 and F8, 3E (lots of RAM!), DPC, DPC+ and CDFJ bankswitching schemes support
 - Superchip (128 bytes of additional RAM!) support
 - Uses only 1 byte of RAM
 - load/store/strobe intrinsics allow the writing of efficient kernels.
@@ -76,6 +76,38 @@ You can then use the stella emulator to run the binary `out.bin`, or copy it on 
 ### Bankswitching
 
 Bankswitching is hidden under the carpet by cc2600. Just specify `bank1` to `bank*n*` before the actual definition to locate either the data or the code into the given bank. cc2600 will compute the number of banks at compile time and will generate the cartridge according to this. Not specifying anything puts the data into bank0, which is the default starting bank. Function calls from bank to bank are allowed only from bank0 to bank*n* and from bank*n* to bank*n*. Bankswitching code is automatically inserted if necessary.
+
+#### CDFJ bankswitching (Harmony / Melody ARM coprocessor)
+
+Include `cdfj.h` to produce a 32KB CDFJ cartridge. The game logic is meant to run on the ARM (C code
+compiled with `arm-none-eabi-gcc`), while cc2600 compiles the 6507 side (kernels, calls to the ARM).
+A complete example is in `examples/cdfj` (`make` builds `build/game.bin`).
+
+Layout of the generated cartridge:
+
+| ROM offset | Content |
+|---|---|
+| `$0000-$07FF` | CDFJ driver: `INCBIN` of `CDFJ_DRIVER` (`#define CDFJ_DRIVER "file"`, default `cdfj_driver.bin`) |
+| `$0800-...` | ARM code: `INCBIN` of `CDFJ_ARM_BIN` (default `arm/bin/arm.bin`) |
+| 6507 banks | cc2600 `bank0` = CDFJ bank 6 (power-up bank) at `$7000`, `bank1` = CDFJ bank 5 at `$6000`, ... `bank6` = CDFJ bank 0 |
+
+Banks not used by 6507 code are left to the ARM code (dasm stops with an error if the ARM code is too big).
+In each 6507 bank, `$1E00-$1EFF` holds an identity table and `$1FF0-$1FFB` the CDFJ registers.
+
+* **Display data** (4KB of RAM shared with the ARM): declare variables with the `display` qualifier.
+  They can't be initialized (do it from the ARM code) and the 6507 can't read them directly: use datastreams.
+  Their offsets are written to `<output>_cdfj_layout.h` (`DD_<name>`, `DD_<name>_SIZE`) for the ARM code.
+* **Fast fetch**: `*GRP0 = DS0DATA;` (or `load(DS0DATA);`) compiles to `LDA #<DS0DATA` and reads datastream 0.
+  Since CDFJ intercepts every `LDA #n` with n <= $23 when fast fetch is on, every other constant loaded in
+  the accumulator is compiled as `LDA CDFJ_ID+n` (identity table: same value, +1 cycle, +1 byte).
+  Constants loaded in X or Y are not affected, so use X/Y in cycle-exact kernels.
+* **Calling the ARM**: `CDFJ_SET_POINTER(offset)` then `*DSWRITE = ...` to pass data, `CDFJ_CALL_ARM()`
+  to run `main()` on the ARM, then `x = DSCOMM;` (fast fetch) to read results.
+* Fast fetch is off at power-up: use `CDFJ_FASTFETCH_ON()`.
+* Calls between banks follow the usual cc2600 rule (from bank0 to bankN, or within a bank).
+
+`misc/cdfj_sim_check.py` runs the 6507 code of the example ROM against a minimal CDFJ model (py65)
+to check bank switching, ARM calls and fast fetches. It does not replace a test in Stella.
 
 #### 3E bankswitching
 

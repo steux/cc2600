@@ -1293,8 +1293,18 @@ fn variable_ram_size(v: &cc6502::compile::Variable) -> usize {
     }
 }
 
-fn strip_quotes(s: &str) -> String {
-    s.trim().trim_matches('"').to_string()
+/// Value of a string macro (#define NAME "value"). The preprocessor replaces
+/// string literals by @n@ placeholders, resolved here.
+fn string_macro(compiler_state: &CompilerState, name: &str) -> Option<String> {
+    let v = compiler_state.context.get_macro(name)?.trim().to_string();
+    if v.len() > 2 && v.starts_with('@') && v.ends_with('@') {
+        if let Ok(n) = v[1..v.len() - 1].parse::<usize>() {
+            if let Some(s) = compiler_state.context.literal_strings.get(n) {
+                return Some(s.clone());
+            }
+        }
+    }
+    Some(v.trim_matches('"').to_string())
 }
 
 /// CDFJ cartridge prelude:
@@ -1308,15 +1318,9 @@ fn generate_cdfj_arm_area(
     maxbank: u32,
     args: &Args,
 ) -> Result<(), Error> {
-    let driver = compiler_state
-        .context
-        .get_macro("CDFJ_DRIVER")
-        .map(|s| strip_quotes(s))
+    let driver = string_macro(compiler_state, "CDFJ_DRIVER")
         .unwrap_or_else(|| "cdfj_driver.bin".to_string());
-    let arm_bin = compiler_state
-        .context
-        .get_macro("CDFJ_ARM_BIN")
-        .map(|s| strip_quotes(s))
+    let arm_bin = string_macro(compiler_state, "CDFJ_ARM_BIN")
         .unwrap_or_else(|| "arm/bin/arm.bin".to_string());
 
     // Display data layout

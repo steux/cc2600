@@ -80,7 +80,7 @@ unsigned char * const AMPLITUDE = 0x23; // audio amplitude (store in AUDV0)
 
 // Write registers
 unsigned char * const DSWRITE     = 0x1FF0; // write to display data via DSCOMM
-unsigned char * const DSPTR       = 0x1FF1; // set DSCOMM pointer: low byte, then high byte
+unsigned char * const DSPTR       = 0x1FF1; // set DSCOMM pointer: high byte, then low byte
 unsigned char * const SETMODE     = 0x1FF2; // fast fetch / audio mode
 unsigned char * const CALLFN      = 0x1FF3; // $FF: run ARM main(), $FE: same with audio interrupts
 
@@ -96,6 +96,10 @@ unsigned char * const SELECTBANK6 = 0x1FFB;
 // Run the ARM code (main() in the ARM C code). The 6507 is held until it returns.
 #define CDFJ_CALL_ARM()           *CALLFN = 0xFF
 #define CDFJ_CALL_ARM_WITH_AUDIO() *CALLFN = 0xFE
+
+// Point the DSCOMM datastream to a display data offset (for DSWRITE writes and
+// DSCOMM fast fetch reads). The high byte must be written first.
+#define CDFJ_SET_POINTER(offset)  *DSPTR = ((offset) >> 8); *DSPTR = ((offset) & 0xff)
 
 // Fast fetch on / off
 #define CDFJ_FASTFETCH_ON()       *SETMODE = FASTON
