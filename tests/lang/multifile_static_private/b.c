@@ -1,0 +1,1 @@
+static unsigned char hidden;
