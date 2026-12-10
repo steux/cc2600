@@ -72,7 +72,6 @@ pub fn build_cartridge(
 ) -> Result<(), Error> {
     let mut superchip = false;
     let mut bankswitching_scheme = "4K";
-    let mut banked_functions = HashSet::<String>::new();
     // Try to figure out what is the bankswitching method
 
     // Let's identitfy superchip
@@ -209,7 +208,6 @@ pub fn build_cartridge(
         }
     }
 
-    let mut banked_function_address = 0;
 
     for f in compiler_state.sorted_functions().iter() {
         if f.1.code.is_some() {
@@ -229,14 +227,15 @@ pub fn build_cartridge(
 
     gstate.compute_functions_actually_in_use()?;
 
+    // Calls between banks: (caller bank, called function)
+    let mut bank_calls = HashSet::<(u32, String)>::new();
     for f in compiler_state.sorted_functions().iter() {
-        if f.1.code.is_some() && f.1.bank == 0 {
-            // Compute banked functions
+        if f.1.code.is_some() {
             if let Some(called_functions) = gstate.functions_call_tree.get(f.0) {
                 for i in called_functions {
                     let fx = compiler_state.functions.get(i).unwrap();
-                    if fx.bank != 0 {
-                        banked_functions.insert(i.clone());
+                    if fx.bank != f.1.bank && !fx.inline {
+                        bank_calls.insert((f.1.bank, i.clone()));
                     }
                 }
             }
@@ -552,21 +551,30 @@ pub fn build_cartridge(
         }
     };
 
-    // Position of each banked function stub (same ordering as the stubs in bank 0)
-    let banked_stub_base = if !banked_functions.is_empty() {
-        0x0FEF - banked_functions.len() * 10
-    } else {
-        0
-    };
-    let mut banked_stub_index = std::collections::HashMap::<String, usize>::new();
-    for bank_ex in 1..=maxbank {
-        for f in compiler_state.sorted_functions().iter() {
-            if f.1.code.is_some() && !f.1.inline && f.1.bank == bank_ex && banked_functions.contains(f.0) {
-                let n = banked_stub_index.len();
-                banked_stub_index.insert(f.0.clone(), n);
+    // Bank switching stubs. Each call from a bank to a function of another bank
+    // gets a 10 bytes slot at the same address in every bank, below $1FF0:
+    //   caller bank, slot+0: LDX <callee bank hotspot> ; 6 x NOP ; RTS
+    //   callee bank, slot+3: JSR function ; LDX <caller bank hotspot>
+    // Calls from bank 0 come first, so that cartridges using only bank 0 calls
+    // keep the same layout.
+    let mut stubs: Vec<(u32, String, u32)> = Vec::new(); // (caller bank, function, callee bank)
+    for caller in 0..=maxbank {
+        for bank_ex in 0..=maxbank {
+            if bank_ex == caller {
+                continue;
+            }
+            for f in compiler_state.sorted_functions().iter() {
+                if f.1.code.is_some()
+                    && !f.1.inline
+                    && f.1.bank == bank_ex
+                    && bank_calls.contains(&(caller, f.0.clone()))
+                {
+                    stubs.push((caller, f.0.clone(), bank_ex));
+                }
             }
         }
     }
+    let stubs_base = 0x0FEF - stubs.len() * 10;
 
     // Generate functions code
     gstate.write("\n; Functions definitions\n\tSEG CODE\n")?;
@@ -925,8 +933,8 @@ Powerup
         } else {
             let end_of_memory = if cdfj {
                 0x1e00
-            } else if !banked_functions.is_empty() {
-                0x1fef - banked_functions.len() * 10
+            } else if !stubs.is_empty() {
+                0x1fef - stubs.len() * 10
             } else if compiler_state.variables.get("PLUSROM_API").is_some() {
                 0x1fef
             } else {
@@ -964,28 +972,20 @@ Powerup
                 }
             }
 
-            if bank == 0 {
-                if !banked_functions.is_empty() {
-                    // Generate bankswitching functions code
-                    banked_function_address = 0x0FEF - banked_functions.len() * 10;
-                    debug!("Banked function address={:04x}", banked_function_address);
+            // Bank switching stubs (in ascending address order)
+            for (index, (caller, function, callee)) in stubs.iter().enumerate() {
+                let address = stubs_base + index * 10;
+                if *caller == bank {
+                    let label = if *caller == 0 {
+                        format!("Call{}", function)
+                    } else {
+                        format!("Call{}_b{}", function, caller)
+                    };
                     gstate.write(&format!(
                         "
         ORG ${:04x}
-        RORG ${:04x}",
-                        bank_file_offset + banked_function_address,
-                        0x1000 + banked_function_address
-                    ))?;
-                    for bank_ex in 1..=maxbank {
-                        for f in compiler_state.sorted_functions().iter() {
-                            if f.1.code.is_some()
-                                && !f.1.inline
-                                && f.1.bank == bank_ex
-                                && banked_functions.contains(f.0)
-                            {
-                                gstate.write(&format!(
-                                    "
-Call{}
+        RORG ${:04x}
+{}
         LDX ${:04x}
         NOP
         NOP
@@ -994,40 +994,24 @@ Call{}
         NOP
         NOP
         RTS",
-                                    f.0,
-                                    hotspot(f.1.bank)
-                                ))?;
-                            }
-                        }
-                    }
-                }
-            } else {
-                for f in compiler_state.sorted_functions().iter() {
-                    let address = banked_stub_base
-                        + 10 * banked_stub_index.get(f.0).copied().unwrap_or(0);
-                    if f.1.code.is_some()
-                        && !f.1.inline
-                        && f.1.bank == bank
-                        && banked_functions.contains(f.0)
-                    {
-                        debug!(
-                            "#{} Banked function address={:04x}",
-                            bank, banked_function_address
-                        );
-                        gstate.write(&format!(
-                            "
+                        bank_file_offset + address,
+                        0x1000 + address,
+                        label,
+                        hotspot(*callee)
+                    ))?;
+                } else if *callee == bank {
+                    gstate.write(&format!(
+                        "
         ORG ${:04x}
         RORG ${:04x}
         JSR {}
         LDX ${:04x}
                     ",
-                            address + bank_file_offset + 3,
-                            0x1000 + address + 3,
-                            f.0,
-                            bankswitching_address
-                        ))?;
-                        banked_function_address += 10;
-                    }
+                        bank_file_offset + address + 3,
+                        0x1000 + address + 3,
+                        function,
+                        hotspot(*caller)
+                    ))?;
                 }
             }
         }
