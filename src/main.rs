@@ -1,6 +1,7 @@
 /*
     cc2600 - a subset of C compiler for the Atari 2600
     Copyright (C) 2023-2024 Bruno STEUX
+    Copyright (C) 2026 JCV
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by

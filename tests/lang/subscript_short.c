@@ -1,3 +1,5 @@
+// Copyright (C) 2026 JCV
+// SPDX-License-Identifier: GPL-3.0-or-later
 // 16 bits array element assigned with a variable subscript
 #include "vcs.h"
 unsigned char X, Y;

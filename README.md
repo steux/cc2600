@@ -40,11 +40,81 @@ cc2600 is implemented in the Rust programming language, a touch of modernity for
 ## Known limitations
 
 
-- The only data types supported are char (8-bit), short (16-bit) and char pointers (16-bits), and one dimensional arrays of these types.
-- Array subscripts are limited to constants, X and Y variables / registers.
+- The only data types supported are char (8-bit), short (16-bit), char pointers (16-bits), one dimensional arrays of these types, and structures of these types.
 - 16-bits arithmetics is implemented but limited to simple operations.
+- Multiplication and division are only available by a power of two (compiled as shifts; division only for unsigned values).
 - No 32-bits operations, no floating point.
-- Works with one C file. No linking provided. Use `#include "other_file.c"` to cope with this.
+- Calling a function in another bank changes X.
+
+
+## Language additions of this fork (C) 2026 JCV
+
+### Several source files
+
+    cc2600 -Iheaders -o game.bin main.c video.c sound.c
+
+Each file is preprocessed with its own macros (translation unit) and the whole program is built into
+one cartridge.
+
+* `static` global variables and functions are private to their file.
+* `extern unsigned char score;` declares a variable defined in another file.
+* A header included by several files (with the same declarations) is accepted; included assembler is
+  inserted once.
+* `#include "file.h"` also searches the directory of the including file.
+
+### Calls between any pair of banks
+
+A function of any bank can call a function of any other bank (not only from bank0). Each pair
+(caller bank, called function) uses a 10 bytes stub at the same address in every bank, below the
+bank switching hotspots. Cartridges that only call from bank0 keep exactly the same layout.
+
+### General array subscripts
+
+* Any expression can be used as a subscript: `a[i + 1]`, `t[j * 2]`, `a[b[i]]`.
+* Two subscripts can be used in the same expression: `a[i] = b[j];`, `x = a[i] + b[j];`. The first one
+  uses Y (saved in `cctmp`), the second one uses X (saved in `ccsavx`, allocated only if needed).
+  Two pointers (`p[i]`, `q[j]`) can't be used in the same expression: indirect addressing only
+  exists with Y.
+* Comparisons work on subscripted values: `if (a[i] == 3)`, `while (a[i] != 0)`. The index registers
+  are restored before the branch, keeping the flags (`PHP` / `LDY cctmp` / `PLP`).
+* X and Y keep their values: `a[i] = Y;` stores Y (not `i`), and X/Y read or written in an expression
+  that uses them as subscripts refer to their saved copies.
+* Fixes: Y was not restored when the branch of `if (a[i])` was taken; the high byte of
+  `s[i] = value` (16 bits array, variable subscript) was stored at a wrong index.
+
+### Structures
+
+```c
+typedef struct { unsigned char x, y; } pos_t;
+struct obj { pos_t p; short speed; unsigned char flags; };
+
+struct obj enemies[8];
+const pos_t starts[2] = { {10, 20}, {30, 40} };   // ROM
+
+enemies[i].p.x = starts[j].x;
+enemies[3] = enemies[i];                           // copies every field
+n = sizeof(struct obj);
+```
+
+Structures are stored as one variable per field (structure of arrays): `enemies[i].p.x` is the
+variable `enemies__p__x[i]`, accessed with the 6502 indexed addressing modes. This is how 2600
+programs usually lay out their tables, and it avoids multiplying the index by the structure size.
+
+* Supported: `struct` and `typedef struct`, nested structures, array fields (in structures that are not
+  arrays), arrays of structures, initializers, memory qualifiers (`const`, `superchip`, `display`,
+  `bankN`... apply to every field), `sizeof`, whole structure assignment, `extern` structures.
+* Not supported: pointers to structures (`->`): use an index; structures as function parameters or
+  return values.
+* The field variables keep readable names (`enemies__p__x`) in the assembler output, in the symbol
+  file, and in the CDFJ display data layout header.
+
+### Tests
+
+`tests/run_tests.py` compiles the programs of `tests/lang`, runs the cartridges on a 6502 core
+(py65, with F8/F6/F4 bank switching) and checks the values of variables (`// EXPECT name = value`).
+
+    pip install py65
+    cargo build --release && python3 tests/run_tests.py
 
 
 ## How to install
@@ -75,7 +145,7 @@ You can then use the stella emulator to run the binary `out.bin`, or copy it on 
 
 ### Bankswitching
 
-Bankswitching is hidden under the carpet by cc2600. Just specify `bank1` to `bank*n*` before the actual definition to locate either the data or the code into the given bank. cc2600 will compute the number of banks at compile time and will generate the cartridge according to this. Not specifying anything puts the data into bank0, which is the default starting bank. Function calls from bank to bank are allowed only from bank0 to bank*n* and from bank*n* to bank*n*. Bankswitching code is automatically inserted if necessary.
+Bankswitching is hidden under the carpet by cc2600. Just specify `bank1` to `bank*n*` before the actual definition to locate either the data or the code into the given bank. cc2600 will compute the number of banks at compile time and will generate the cartridge according to this. Not specifying anything puts the data into bank0, which is the default starting bank. Functions of any bank can call functions of any other bank (with 3E: from bank0 or within a bank). Bankswitching code is automatically inserted if necessary.
 
 #### CDFJ bankswitching (Harmony / Melody ARM coprocessor)
 
@@ -106,7 +176,7 @@ In each 6507 bank, `$1E00-$1EFF` holds an identity table and `$1FF0-$1FFB` the C
 * Fast fetch is off at power-up: use `CDFJ_FASTFETCH_ON()`.
 * The datastream increments and the display data RAM are random at power-up: the ARM code must
   call `setIncrement(i, 1, 0)` for streams 0-34 (DSCOMM included) and clear the RAM at initialization.
-* Calls between banks follow the usual cc2600 rule (from bank0 to bankN, or within a bank).
+* Functions of any bank can call functions of any other bank.
 
 `misc/cdfj_sim_check.py` runs the 6507 code of the example ROM against a minimal CDFJ model (py65)
 to check bank switching, ARM calls and fast fetches. It does not replace a test in Stella.

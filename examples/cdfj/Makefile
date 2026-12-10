@@ -1,3 +1,5 @@
+# Copyright (C) 2026 JCV
+# SPDX-License-Identifier: GPL-3.0-or-later
 ###############################################################################
 # CDFJ example: 6507 code compiled with cc2600, ARM code compiled with gcc,
 # assembled into a 32KB CDFJ cartridge with dasm.

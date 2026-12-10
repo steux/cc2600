@@ -1,3 +1,5 @@
+// Copyright (C) 2026 JCV
+// SPDX-License-Identifier: GPL-3.0-or-later
 // second file: same header, its own static symbols
 #include "vcs.h"
 #include "game.h"

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 JCV
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Functional check of a cc2600 CDFJ ROM without an emulator.
 
 Runs the 6507 code of a CDFJ cartridge (py65 6502 core) against a minimal

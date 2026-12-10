@@ -1,5 +1,7 @@
 # CDFJ example
 
+Copyright (C) 2026 JCV (except the files from the Collect3 tutorial listed below)
+
 * `game.c`: 6507 side (cc2600): kernel reading 2 datastreams with fast fetch, ARM calls in
   vertical blank and overscan, one function in bank1 to exercise CDFJ bank switching.
 * `arm/main.c`: ARM side (gcc): joystick handling, sprite drawn in display data, datastream pointers.

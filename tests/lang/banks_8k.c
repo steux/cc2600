@@ -1,3 +1,5 @@
+// Copyright (C) 2026 JCV
+// SPDX-License-Identifier: GPL-3.0-or-later
 // F8 (8K): bank1 calls back into bank0
 #include "vcs.h"
 unsigned char X, Y;

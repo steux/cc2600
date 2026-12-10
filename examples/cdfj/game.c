@@ -1,3 +1,5 @@
+// Copyright (C) 2026 JCV
+// SPDX-License-Identifier: GPL-3.0-or-later
 // game.c - 6507 side of a minimal CDFJ example, compiled with cc2600.
 //
 // The 6507 only runs the display kernel. The game logic runs on the ARM

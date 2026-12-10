@@ -1,3 +1,5 @@
+// Copyright (C) 2026 JCV
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Comparisons with a subscript, and Y preserved on every path
 #include "vcs.h"
 unsigned char X, Y;

@@ -1,3 +1,5 @@
+// Copyright (C) 2026 JCV
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Calls between any pair of banks (F4, 32K)
 #include "vcs.h"
 unsigned char X, Y;

@@ -1,3 +1,5 @@
+// Copyright (C) 2026 JCV
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Structure with an array field and a pointer field, local structures
 #include "vcs.h"
 unsigned char X, Y;

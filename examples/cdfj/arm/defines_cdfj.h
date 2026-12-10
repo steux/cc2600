@@ -2,6 +2,7 @@
 File: defines_cdf.h
 Description: CDF bankswitching utilities
 (C) Copyright 2017 - Chris Walton, Fred Quimby, Darrell Spice Jr
+Modified 2026 JCV: inline functions made static inline
 ******************************************************************************/
 
 #ifndef __CDFDEFINES_H

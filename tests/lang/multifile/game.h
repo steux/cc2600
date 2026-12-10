@@ -1,3 +1,5 @@
+// Copyright (C) 2026 JCV
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Shared declarations (included by every file)
 #ifndef GAME_H
 #define GAME_H

@@ -1,3 +1,5 @@
+// Copyright (C) 2026 JCV
+// SPDX-License-Identifier: GPL-3.0-or-later
 // shared.h - constants shared by the 6507 code (cc2600) and the ARM code (gcc)
 // Only #define lines: both compilers include this file.
 

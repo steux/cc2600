@@ -1,3 +1,5 @@
+// Copyright (C) 2026 JCV
+// SPDX-License-Identifier: GPL-3.0-or-later
 // main.c - ARM side of a minimal CDFJ example, compiled with arm-none-eabi-gcc.
 //
 // main() is called each time the 6507 writes $FF to CALLFN. The 6507 waits

@@ -1,3 +1,5 @@
+// Copyright (C) 2026 JCV
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Y and X used together with a subscript that needs Y or X
 #include "vcs.h"
 unsigned char X, Y;

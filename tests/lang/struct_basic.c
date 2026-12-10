@@ -1,3 +1,5 @@
+// Copyright (C) 2026 JCV
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Structures: variables, arrays of structures, nested structures, typedef,
 // initializers in ROM, whole structure assignment, sizeof
 #include "vcs.h"
