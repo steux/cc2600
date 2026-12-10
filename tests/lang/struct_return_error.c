@@ -3,6 +3,8 @@
 #include "vcs.h"
 unsigned char X, Y;
 struct pos { unsigned char x, y; };
-struct pos make() { }
+struct size { unsigned char w, h; };
+struct size s;
+struct pos make() { return s; }
 void main() { while (1); }
-// EXPECT_ERROR Structures can't be returned by functions
+// EXPECT_ERROR make must return a structure of type pos

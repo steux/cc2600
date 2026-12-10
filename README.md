@@ -71,6 +71,7 @@ bank switching hotspots. Cartridges that only call from bank0 keep exactly the s
 ### General array subscripts
 
 * Any expression can be used as a subscript: `a[i + 1]`, `t[j * 2]`, `a[b[i]]`.
+* A constant offset added to X or Y uses the indexed addressing directly: `a[X + 1]` is `LDA a+1,X`.
 * Two subscripts can be used in the same expression: `a[i] = b[j];`, `x = a[i] + b[j];`. The first one
   uses Y (saved in `cctmp`), the second one uses X (saved in `ccsavx`, allocated only if needed).
   Two pointers (`p[i]`, `q[j]`) can't be used in the same expression: indirect addressing only
@@ -103,20 +104,20 @@ programs usually lay out their tables, and it avoids multiplying the index by th
 * Supported: `struct` and `typedef struct`, nested structures, array fields (in structures that are not
   arrays), arrays of structures, initializers, memory qualifiers (`const`, `superchip`, `display`,
   `bankN`... apply to every field), `sizeof`, whole structure assignment, `extern` structures,
-  pointers to structures, structures as function parameters.
-* Not supported: structures returned by value (return a pointer).
+  pointers to structures (with NULL), structures as function parameters and as return values.
 
 #### Pointers to structures
 
 ```c
 typedef struct { unsigned char x, y; short speed; } obj_t;
-obj_t enemies[4], player;          // pool obj_t: enemies = 0..3, player = 4
+obj_t enemies[4], player;          // pool obj_t: enemies = 1..4, player = 5 (0 is NULL)
 obj_t *p = &enemies[1];
 p->x = 3;                          // obj_t__x[p] = 3
 p++;                               // next structure of the pool
 *p = player;                       // copies every field
 void move(obj_t *o, unsigned char dx) { o->x += dx; }
-obj_t *find();                     // functions can return a pointer
+obj_t *find();                     // functions can return a pointer (or NULL)
+for (it = head; it; it = it->next) ...
 ```
 
 The global structures of a type used through pointers are stored in one pool per type: one array
@@ -126,15 +127,26 @@ its pool, so `p->x` compiles to `LDY p` / `LDA obj_t__x,Y`. There is one pool in
 pointer fields (`struct node { struct node *next; }`, initialized with `&name[k]` in ROM tables) and
 `f()->field` work as in C.
 
-* A pool holds at most 256 structures. `0` is the index of the first structure of the pool: there is
-  no NULL pointer, use a flag or a sentinel structure.
+* Index 0 of every pool is reserved: it is the `NULL` pointer (`p = NULL`, `if (p)`, `!p`,
+  `p != NULL` work as in C). This costs the size of one structure per pool. A pool holds at most 255
+  structures.
 * The address of a local structure, or of a structure placed in a specific memory (`superchip`,
   `display`, `bankN`...), can't be taken. Structures used through pointers can't have array fields.
 
-#### Structures as parameters
+#### Structures as parameters and return values
 
 A structure passed by value is passed field by field: `unsigned char dist(struct pos a, struct pos b)`
 becomes a function with 4 parameters, and `dist(units[i].p, boss.p)` passes the 4 fields.
+
+A function returning a structure writes it to its return area, one global variable per field
+(`make__ret__x`, `make__ret__y`), that the caller reads:
+
+```c
+struct pos make(unsigned char x, unsigned char y) { struct pos r; r.x = x; r.y = y; return r; }
+cur = make(3, 4);          // make(3, 4); cur__x = make__ret__x, cur__y = make__ret__y;
+v = make(7, 8).y;
+draw(make(1, 2));          // passed by value
+```
 * The field variables keep readable names (`enemies__p__x`, or `obj_t__x` for a pool) in the assembler
   output, in the symbol file, and in the CDFJ display data layout header.
 
