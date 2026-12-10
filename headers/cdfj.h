@@ -17,6 +17,12 @@
 // fast fetch). Their offsets are exported for the ARM code to
 // <output>_cdfj_layout.h as DD_<name>.
 //
+// ARM INITIALIZATION
+// At power-up the display data RAM and the datastream increments hold random
+// values: the ARM code must clear the RAM and call setIncrement(i, 1, 0) for
+// every datastream it uses (0-31, DSCOMM = 32, DSJMP1/2 = 33/34) before the
+// 6507 reads any datastream. See examples/cdfj/arm/main.c (FN_INIT).
+//
 // FAST FETCH
 // When fast fetch is on (*SETMODE = FASTON), "LDA #n" with n <= $23 returns
 // the next byte of datastream n. To read a datastream, assign one of the DSxDATA

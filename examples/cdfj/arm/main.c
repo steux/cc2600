@@ -50,11 +50,19 @@ int main(void)
     unsigned char *comm = RAM + DD_comm;
 
     switch (comm[COMM_FN]) {
-    case FN_INIT:
+    case FN_INIT: {
+        int i;
+        // At power-up the display data RAM and the datastream increments hold
+        // random values: clear the RAM and set every increment to 1.0
+        // (streams 0-31, DSCOMM, DSJMP1, DSJMP2)
+        clear(RAM, 4096);
+        for (i = 0; i <= 34; i++)
+            setIncrement(i, 1, 0);
         frame = 0;
         player_y = (KERNEL_LINES - SPRITE_HEIGHT) / 2;
         draw();
         break;
+    }
 
     case FN_VBLANK: {
         unsigned char swcha = comm[COMM_SWCHA];

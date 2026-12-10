@@ -31,6 +31,7 @@ class Cart:
         self.bank = 6                    # CDFJ powers up in bank 6
         self.ram = bytearray(4096)       # display data
         self.ptr = [0] * 36              # datastream pointers (0x20 = DSCOMM)
+        self.inc = [0] * 36              # increments: random at power-up (0 here)
         self.mode = 0xFF                 # fast fetch off
         self.fetches = {}
         self.bank_history = [6]
@@ -43,7 +44,7 @@ class Cart:
 
     def fetch(self, stream):
         v = self.ram[self.ptr[stream] & 0xFFF]
-        self.ptr[stream] += 1
+        self.ptr[stream] += self.inc[stream]
         self.fetches[stream] = self.fetches.get(stream, 0) + 1
         return v
 
@@ -77,6 +78,7 @@ class Cart:
         fn, swcha, inpt4 = self.ram[comm], self.ram[comm + 1], self.ram[comm + 2]
         self.calls.append(fn)
         if fn == 0:
+            self.inc = [1] * 35 + [0]   # setIncrement(i, 1, 0) for i in 0..34
             self.arm_y = (KERNEL_LINES - SPRITE_HEIGHT) // 2
         elif fn == 1:
             hm = 0

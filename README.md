@@ -104,6 +104,8 @@ In each 6507 bank, `$1E00-$1EFF` holds an identity table and `$1FF0-$1FFB` the C
 * **Calling the ARM**: `CDFJ_SET_POINTER(offset)` then `*DSWRITE = ...` to pass data, `CDFJ_CALL_ARM()`
   to run `main()` on the ARM, then `x = DSCOMM;` (fast fetch) to read results.
 * Fast fetch is off at power-up: use `CDFJ_FASTFETCH_ON()`.
+* The datastream increments and the display data RAM are random at power-up: the ARM code must
+  call `setIncrement(i, 1, 0)` for streams 0-34 (DSCOMM included) and clear the RAM at initialization.
 * Calls between banks follow the usual cc2600 rule (from bank0 to bankN, or within a bank).
 
 `misc/cdfj_sim_check.py` runs the 6507 code of the example ROM against a minimal CDFJ model (py65)
