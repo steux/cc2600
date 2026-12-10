@@ -28,7 +28,7 @@ cc2600 is implemented in the Rust programming language, a touch of modernity for
 
 
 - Produces DASM compatible code ([DASM](https://github.com/dasm-assembler/dasm) is required as a second stage compiler) 
-- Native Atari F4, F6 and F8, 3E (lots of RAM!), DPC, DPC+ and CDFJ bankswitching schemes support
+- Native Atari F4, F6 and F8, EF (64K), 3E (lots of RAM!), DPC, DPC+ and CDFJ bankswitching schemes support
 - Superchip (128 bytes of additional RAM!) support
 - Uses only 1 byte of RAM
 - load/store/strobe intrinsics allow the writing of efficient kernels.
@@ -153,7 +153,8 @@ draw(make(1, 2));          // passed by value
 ### Tests
 
 `tests/run_tests.py` compiles the programs of `tests/lang`, runs the cartridges on a 6502 core
-(py65, with F8/F6/F4 bank switching) and checks the values of variables (`// EXPECT name = value`).
+(py65, with F8/F6/F4/EF bank switching and Superchip RAM) and checks the values of variables
+(`// EXPECT name = value`).
 
     pip install py65
     cargo build --release && python3 tests/run_tests.py
@@ -189,6 +190,21 @@ You can then use the stella emulator to run the binary `out.bin`, or copy it on 
 
 Bankswitching is hidden under the carpet by cc2600. Just specify `bank1` to `bank*n*` before the actual definition to locate either the data or the code into the given bank. cc2600 will compute the number of banks at compile time and will generate the cartridge according to this. Not specifying anything puts the data into bank0, which is the default starting bank. Functions of any bank can call functions of any other bank (with 3E: from bank0 or within a bank). Bankswitching code is automatically inserted if necessary.
 
+#### EF bankswitching (64K)
+
+Functions or data in `bank8` to `bank15` select EF: 16 banks of 4KB switched by the hotspots
+`$1FE0-$1FEF`. With `superchip` variables the cartridge is EFSC.
+
+* The bank switching stubs go below `$1FE0`. `$1FF0-$1FFB` are left free in every bank (the 6507
+  has no NMI, so only the RESET and IRQ vectors are written), except `$1FF8-$1FFB` of bank 15,
+  which holds the `EFEF`/`EFSC` signature that emulators look for at the end of the ROM.
+* After the bank switching code (and the power-up code in bank 0), each bank holds, in this order:
+  the C functions, the ROM tables, then the assembler included in
+  that bank. The assembler comes last so that it can place code at fixed addresses with `ORG`/`RORG`
+  (file offset = bank * $1000).
+* `#define RESET_VECTOR "label"` replaces the reset entry of the banks (by default the code that
+  selects bank 0 and runs `main`). Useful when a bank written in assembler has its own reset code.
+
 #### CDFJ bankswitching (Harmony / Melody ARM coprocessor)
 
 Include `cdfj.h` to produce a 32KB CDFJ cartridge. The game logic is meant to run on the ARM (C code
@@ -205,7 +221,7 @@ Layout of the generated cartridge:
 
 Banks not used by 6507 code are left to the ARM code (dasm stops with an error if the ARM code is too big).
 Each 6507 bank holds, in this order: the power-up code (bank 0 only), the C functions, the constant pool
-(see fast fetch), the assembler files included with `#include "file.asm"`, then the ROM tables.
+(see fast fetch), the ROM tables, then the assembler files included with `#include "file.asm"`.
 `$1FF0-$1FFB` are the CDFJ registers. Since the C code comes before the included assembler, a kernel
 written in assembler can use `ORG`/`ALIGN` to place its code at fixed addresses after it.
 At power-up all of `$00-$FF` (TIA and RAM) is cleared and the stack pointer is `$FF`; when `main`
@@ -246,7 +262,7 @@ DPC+ coprocessor is also supported, and opens up to 4KB of display RAM, 2B of mu
 
 ### Superchip
 
-Superchip support is automatically activated if you use the keywork `superchip` before a variable declaration. It yields 128 bytes of additionnal RAM. Note that this is not compatible with 3E, DPC and DPC+ bankswitching schemes (but 3E and DPC+ provide some RAM by other ways).
+Superchip support is automatically activated if you use the keywork `superchip` before a variable declaration. It yields 128 bytes of additionnal RAM. It works with F8, F6, F4 and EF (EFSC). Note that this is not compatible with 3E, DPC and DPC+ bankswitching schemes (but 3E and DPC+ provide some RAM by other ways).
 
 
 ### Intrinsics

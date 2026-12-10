@@ -7,7 +7,8 @@
 # the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 """Compiles each tests/lang/*.c (or the multi-file tests in tests/lang/*/),
-runs the cartridge on a 6502 core (py65) with F8/F6/F4 bank switching, and
+runs the cartridge on a 6502 core (py65) with F8/F6/F4/EF bank switching
+(and Superchip RAM), and
 checks the final values of variables.
 
 A test ends its main() with an infinite loop (while (1);). Expected values are
@@ -31,7 +32,7 @@ from py65.devices.mpu6502 import MPU
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CC2600 = os.environ.get("CC2600", os.path.join(ROOT, "target", "release", "cc2600"))
 HEADERS = os.path.join(ROOT, "headers")
-HOTSPOTS = {4096: None, 8192: (0xFF8, 2), 16384: (0xFF6, 4), 32768: (0xFF4, 8)}
+HOTSPOTS = {4096: None, 8192: (0xFF8, 2), 16384: (0xFF6, 4), 32768: (0xFF4, 8), 65536: (0xFE0, 16)}
 
 
 class Bus:
@@ -40,6 +41,8 @@ class Bus:
         self.ram = bytearray(128)
         self.hot = HOTSPOTS[len(rom)]
         self.bank = 0
+        # Superchip: cc2600 fills the first 256 bytes of each bank with $FF
+        self.sc = bytearray(128) if len(rom) > 4096 and rom[:256] == b"\xff" * 256 else None
 
     def __len__(self):
         return 0x10000
@@ -51,6 +54,8 @@ class Bus:
     def __getitem__(self, addr):
         a = addr & 0x1FFF
         if a & 0x1000:
+            if self.sc is not None and (a & 0xF80) == 0x080:
+                return self.sc[a & 0x7F]
             v = self.rom[self.bank * 0x1000 + (a & 0xFFF)]
             self._hotspot(a)
             return v
@@ -61,6 +66,8 @@ class Bus:
     def __setitem__(self, addr, v):
         a = addr & 0x1FFF
         if a & 0x1000:
+            if self.sc is not None and (a & 0xF80) == 0:
+                self.sc[a & 0x7F] = v
             self._hotspot(a)
         elif (a & 0x0280) == 0x0080:
             self.ram[a & 0x7F] = v
@@ -111,7 +118,8 @@ def run_test(sources):
             if name not in syms:
                 failures.append("unknown symbol " + name)
                 continue
-            got = bus.ram[(syms[name] + index) & 0x7F]
+            addr = syms[name] + index
+            got = bus.sc[addr & 0x7F] if addr & 0x1000 else bus.ram[addr & 0x7F]
             if got != value:
                 failures.append("%s[%d] = %d, expected %d" % (name, index, got, value))
         return failures

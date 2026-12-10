@@ -160,6 +160,14 @@ pub fn build_cartridge(
                     maxbank = 7;
                     0x1FF4
                 }
+                8..=15 => {
+                    // EF (64K): hotspots $1FE0-$1FEF select banks 0-15
+                    if bankswitching_scheme == "4K" {
+                        bankswitching_scheme = if superchip { "EFSC" } else { "EF" };
+                    }
+                    maxbank = 15;
+                    0x1FE0
+                }
                 _ => {
                     return Err(Error::Unimplemented {
                         feature: "Bankswitching scheme not implemented",
@@ -575,7 +583,9 @@ pub fn build_cartridge(
             }
         }
     }
-    let stubs_base = 0x0FEF - stubs.len() * 10;
+    // EF: the stubs go below the hotspots ($1FE0-$1FEF)
+    let ef = bankswitching_scheme == "EF" || bankswitching_scheme == "EFSC";
+    let stubs_base = if ef { 0x0FE0 } else { 0x0FEF } - stubs.len() * 10;
 
     // Generate functions code
     gstate.write("\n; Functions definitions\n\tSEG CODE\n")?;
@@ -749,8 +759,8 @@ Powerup
             }
         }
 
-        // CDFJ: the C code comes first, then the included assembler (kernels)
-        if !cdfj {
+        // CDFJ and EF: the C code comes first, then the included assembler
+        if !(cdfj || ef) {
         // Generate included assembler
         for (i, asm) in compiler_state.included_assembler.iter().enumerate() {
             let basm = if let Some(b) = asm.3 { b } else { 0 };
@@ -824,42 +834,6 @@ Powerup
                 }
                 filled += pool.len() as u32;
             }
-        }
-
-        if cdfj {
-        // Generate included assembler
-        for (i, asm) in compiler_state.included_assembler.iter().enumerate() {
-            let basm = if let Some(b) = asm.3 { b } else { 0 };
-            debug!("assembler: {} {} {}", i, bank, basm);
-            if bank == basm {
-                gstate.write(&asm.0)?;
-                let name;
-                if let Some(n) = &asm.1 {
-                    name = n.as_str();
-                } else {
-                    name = "Unknown";
-                }
-                if let Some(s) = asm.2 {
-                    filled += s as u32;
-                    if args.verbose {
-                        println!(
-                            " - Assembler {} code (filled {}/{})",
-                            name, filled, banksize
-                        );
-                    }
-                } else {
-                    let nl = asm.0.lines().count() as u32;
-                    filled += nl * 3; // 3 bytes default per line estimate.
-                    if args.verbose {
-                        println!(
-                            " - Assembler {} code (filled {}/{} - estimated)",
-                            name, filled, banksize
-                        );
-                    }
-                }
-            }
-        }
-
         }
 
         // Generate ROM tables
@@ -988,6 +962,59 @@ Powerup
             }
         }
 
+        // CDFJ and EF: the included assembler comes last, so that it can place
+        // code at fixed addresses (ORG/RORG) after the C code and tables
+        if cdfj || ef {
+            let end_of_memory = if ef {
+                0x1fe0 - stubs.len() * 10 // EF hotspots
+            } else if stubs.is_empty() {
+                0x1ff0 // CDFJ registers
+            } else {
+                0x1fef - stubs.len() * 10
+            };
+            gstate.write(&format!(
+                "
+        ECHO ([${:04x}-.]d), \"bytes free in bank {} (C code and tables)\"
+        ",
+                end_of_memory, bank
+            ))?;
+        }
+        if cdfj || ef {
+        // Generate included assembler
+        for (i, asm) in compiler_state.included_assembler.iter().enumerate() {
+            let basm = if let Some(b) = asm.3 { b } else { 0 };
+            debug!("assembler: {} {} {}", i, bank, basm);
+            if bank == basm {
+                gstate.write(&asm.0)?;
+                let name;
+                if let Some(n) = &asm.1 {
+                    name = n.as_str();
+                } else {
+                    name = "Unknown";
+                }
+                if let Some(s) = asm.2 {
+                    filled += s as u32;
+                    if args.verbose {
+                        println!(
+                            " - Assembler {} code (filled {}/{})",
+                            name, filled, banksize
+                        );
+                    }
+                } else {
+                    let nl = asm.0.lines().count() as u32;
+                    filled += nl * 3; // 3 bytes default per line estimate.
+                    if args.verbose {
+                        println!(
+                            " - Assembler {} code (filled {}/{} - estimated)",
+                            name, filled, banksize
+                        );
+                    }
+                }
+            }
+        }
+
+        }
+
         // Epilogue code
         if bankswitching_scheme == "3E" {
             if bank == 0 {
@@ -1023,6 +1050,8 @@ Powerup
         } else {
             let end_of_memory = if cdfj && stubs.is_empty() {
                 0x1ff0 // CDFJ registers
+            } else if ef {
+                0x1fe0 - stubs.len() * 10 // EF hotspots
             } else if !stubs.is_empty() {
                 0x1fef - stubs.len() * 10
             } else if compiler_state.variables.get("PLUSROM_API").is_some() {
@@ -1030,12 +1059,15 @@ Powerup
             } else {
                 0x1ffa
             };
-            gstate.write(&format!(
-                "
+            // CDFJ and EF: written before the included assembler
+            if !(cdfj || ef) {
+                gstate.write(&format!(
+                    "
         ECHO ([${:04x}-.]d), \"bytes free in bank {}\"
         ",
-                end_of_memory, bank
-            ))?;
+                    end_of_memory, bank
+                ))?;
+            }
 
             // Bank switching stubs (in ascending address order)
             for (index, (caller, function, callee)) in stubs.iter().enumerate() {
@@ -1128,6 +1160,35 @@ Powerup
                     bank * 0x400 + 0x3ff
                 ))?;
             }
+        } else if ef {
+            // EF: $1FF0-$1FFB are left free (the 6507 has no NMI), except $1FF8-$1FFB
+            // of bank 15: emulators look for the EF/EFSC signature in the last 8 bytes.
+            // RESET_VECTOR (#define RESET_VECTOR "label") replaces the default reset entry.
+            if b == maxbank {
+                gstate.write(&format!(
+                    "
+        ORG ${:04x}
+        RORG $1FF8
+        .byte \"{}\"
+",
+                    bank_file_offset + 0xFF8,
+                    if superchip { "EFSC" } else { "EFEF" }
+                ))?;
+            }
+            let reset = string_macro(compiler_state, "RESET_VECTOR")
+                .unwrap_or_else(|| starting_code.to_string());
+            gstate.write(&format!(
+                "
+        ORG ${:04x}
+        RORG $1FFC
+
+        .word {}\t; RESET
+        .word {}\t; IRQ
+        \n",
+                bank_file_offset + 0xFFC,
+                reset,
+                reset
+            ))?;
         } else if cdfj {
             // $1FF0-$1FFB are CDFJ registers: only RESET and IRQ vectors are set
             gstate.write(&format!(
