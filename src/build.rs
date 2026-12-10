@@ -671,28 +671,44 @@ BankSwitch
 
         // Generate startup code
         if bank == 0 {
-            gstate.write(&format!(
+            if cdfj {
+                // CDFJ: fast fetch off first, then all of $00-$FF (TIA and RAM)
+                // is cleared, VSYNC included
+                gstate.write(
+                    "
+Powerup
+        SEI		; Set the interrupt masking flag in the processor status register.
+        CLD		; Clear the BCD mode flag in the processor status register.
+        LDX #$FF
+        STX $1FF2	; CDFJ SETMODE: fast fetch off, digital audio off
+        INX
+        TXA
+.loop	  STA $00,X
+        INX
+        BNE .loop
+        DEX
+        TXS
+        ",
+                )?;
+                filled += 16;
+            } else {
+            gstate.write(
                 "
 Powerup
         SEI		; Set the interrupt masking flag in the processor status register.
         CLD		; Clear the BCD mode flag in the processor status register. 
         LDX #$FF	
         TXS
-{}
         LDA #0
 .loop	  STA $00,X	
         DEX
         CPX #$40	
         BNE .loop
         ",
-                if cdfj {
-                    "        STX $1FF2\t; CDFJ SETMODE: fast fetch off, digital audio off"
-                } else {
-                    ""
-                }
-            ))?;
+            )?;
 
-            filled += if cdfj { 17 } else { 14 };
+            filled += 14;
+            }
 
             if bankswitching_scheme == "3EP" {
                 gstate.write(
@@ -708,17 +724,33 @@ Powerup
                 filled += 12;
             }
 
-            gstate.write(
-                "
+            // CDFJ: when main is the first function of the bank, the power up code
+            // falls into it
+            let first_function = compiler_state
+                .sorted_functions()
+                .iter()
+                .find(|f| {
+                    f.1.code.is_some()
+                        && !f.1.inline
+                        && f.1.bank == bank
+                        && gstate.functions_actually_in_use.get(f.0).is_some()
+                })
+                .map(|f| f.0.clone());
+            if !(cdfj && first_function.as_deref() == Some("main")) {
+                gstate.write(
+                    "
         JMP main
         ",
-            )?;
-            filled += 3;
+                )?;
+                filled += 3;
+            }
             if args.verbose {
                 println!(" - Powerup code : {filled}/{banksize}");
             }
         }
 
+        // CDFJ: the C code comes first, then the included assembler (kernels)
+        if !cdfj {
         // Generate included assembler
         for (i, asm) in compiler_state.included_assembler.iter().enumerate() {
             let basm = if let Some(b) = asm.3 { b } else { 0 };
@@ -752,6 +784,8 @@ Powerup
             }
         }
 
+        }
+
         // Generate functions code
         for f in compiler_state.sorted_functions().iter() {
             if f.1.code.is_some()
@@ -763,7 +797,10 @@ Powerup
 
                 gstate.write(&format!("\n{}\tSUBROUTINE\n", f.0))?;
                 gstate.write_function(f.0)?;
-                gstate.write("\tRTS\n")?;
+                // No RTS after a final unconditional jump
+                if !gstate.function_ends_with_jump(f.0) {
+                    gstate.write("\tRTS\n")?;
+                }
 
                 if args.verbose {
                     let s = gstate.functions_code.get(f.0).unwrap().size_bytes() + 1;
@@ -771,6 +808,58 @@ Powerup
                     println!(" - {} function (filled {}/{})", f.0, filled, banksize);
                 }
             }
+        }
+
+        // CDFJ: pool of constants, right after the code of the bank
+        if cdfj {
+            if let Some(pool) = gstate.cdfj_constants.get(&bank).cloned() {
+                gstate.write(
+                    "
+; Constants: LDA #n with n <= $23 is a datastream fast fetch when fast fetch
+; is on, so the constants loaded in A are read from here (LDA CDFJ_K<bank>_<n>)
+",
+                )?;
+                for (n, value) in pool.iter().enumerate() {
+                    gstate.write(&format!("CDFJ_K{}_{:<6}\t.byte {}\n", bank, n, value))?;
+                }
+                filled += pool.len() as u32;
+            }
+        }
+
+        if cdfj {
+        // Generate included assembler
+        for (i, asm) in compiler_state.included_assembler.iter().enumerate() {
+            let basm = if let Some(b) = asm.3 { b } else { 0 };
+            debug!("assembler: {} {} {}", i, bank, basm);
+            if bank == basm {
+                gstate.write(&asm.0)?;
+                let name;
+                if let Some(n) = &asm.1 {
+                    name = n.as_str();
+                } else {
+                    name = "Unknown";
+                }
+                if let Some(s) = asm.2 {
+                    filled += s as u32;
+                    if args.verbose {
+                        println!(
+                            " - Assembler {} code (filled {}/{})",
+                            name, filled, banksize
+                        );
+                    }
+                } else {
+                    let nl = asm.0.lines().count() as u32;
+                    filled += nl * 3; // 3 bytes default per line estimate.
+                    if args.verbose {
+                        println!(
+                            " - Assembler {} code (filled {}/{} - estimated)",
+                            name, filled, banksize
+                        );
+                    }
+                }
+            }
+        }
+
         }
 
         // Generate ROM tables
@@ -932,8 +1021,8 @@ Powerup
                 ))?;
             }
         } else {
-            let end_of_memory = if cdfj {
-                0x1e00
+            let end_of_memory = if cdfj && stubs.is_empty() {
+                0x1ff0 // CDFJ registers
             } else if !stubs.is_empty() {
                 0x1fef - stubs.len() * 10
             } else if compiler_state.variables.get("PLUSROM_API").is_some() {
@@ -947,31 +1036,6 @@ Powerup
         ",
                 end_of_memory, bank
             ))?;
-
-            if cdfj {
-                // Identity table used to load constants without triggering fast fetch
-                gstate.write(&format!(
-                    "
-        IF . > $1E00
-            ECHO \"ERROR: bank {} overflows into the CDFJ identity table ($1E00)\"
-            ERR
-        ENDIF
-        ORG ${:04x}
-        RORG $1E00
-; Identity table (CDFJ_ID+n = n): constants are loaded from here, since
-; LDA #n with n <= $23 is a datastream fast fetch when fast fetch is on
-",
-                    bank,
-                    bank_file_offset + 0xE00
-                ))?;
-                for row in 0..16 {
-                    gstate.write("\thex ")?;
-                    for col in 0..16 {
-                        gstate.write(&format!("{:02x}", row * 16 + col))?;
-                    }
-                    gstate.write("\n")?;
-                }
-            }
 
             // Bank switching stubs (in ascending address order)
             for (index, (caller, function, callee)) in stubs.iter().enumerate() {
@@ -1391,7 +1455,6 @@ CDFJ_ARM_END
 \t\tECHO \"ERROR: ARM code overlaps 6507 banks\"
 \t\tERR
 \tENDIF
-CDFJ_ID EQU $1E00
 ",
         driver, arm_bin, first_6507_bank_offset, first_6507_bank_offset
     ))?;

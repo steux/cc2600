@@ -204,14 +204,20 @@ Layout of the generated cartridge:
 | 6507 banks | cc2600 `bank0` = CDFJ bank 6 (power-up bank) at `$7000`, `bank1` = CDFJ bank 5 at `$6000`, ... `bank6` = CDFJ bank 0 |
 
 Banks not used by 6507 code are left to the ARM code (dasm stops with an error if the ARM code is too big).
-In each 6507 bank, `$1E00-$1EFF` holds an identity table and `$1FF0-$1FFB` the CDFJ registers.
+Each 6507 bank holds, in this order: the power-up code (bank 0 only), the C functions, the constant pool
+(see fast fetch), the assembler files included with `#include "file.asm"`, then the ROM tables.
+`$1FF0-$1FFB` are the CDFJ registers. Since the C code comes before the included assembler, a kernel
+written in assembler can use `ORG`/`ALIGN` to place its code at fixed addresses after it.
+At power-up all of `$00-$FF` (TIA and RAM) is cleared and the stack pointer is `$FF`; when `main`
+is the first function of bank 0, the power-up code falls through into it.
 
 * **Display data** (4KB of RAM shared with the ARM): declare variables with the `display` qualifier.
   They can't be initialized (do it from the ARM code) and the 6507 can't read them directly: use datastreams.
   Their offsets are written to `<output>_cdfj_layout.h` (`DD_<name>`, `DD_<name>_SIZE`) for the ARM code.
 * **Fast fetch**: `*GRP0 = DS0DATA;` (or `load(DS0DATA);`) compiles to `LDA #<DS0DATA` and reads datastream 0.
   Since CDFJ intercepts every `LDA #n` with n <= $23 when fast fetch is on, every other constant loaded in
-  the accumulator is compiled as `LDA CDFJ_ID+n` (identity table: same value, +1 cycle, +1 byte).
+  the accumulator is compiled as `LDA CDFJ_K<bank>_<n>`, a read of a ROM constant pool placed after the
+  code of the bank (one byte per distinct value; same value, +1 cycle, +1 byte).
   Constants loaded in X or Y are not affected, so use X/Y in cycle-exact kernels.
 * **Calling the ARM**: `CDFJ_SET_POINTER(offset)` then `*DSWRITE = ...` to pass data, `CDFJ_CALL_ARM()`
   to run `main()` on the ARM, then `x = DSCOMM;` (fast fetch) to read results.
@@ -219,6 +225,8 @@ In each 6507 bank, `$1E00-$1EFF` holds an identity table and `$1FF0-$1FFB` the C
 * The datastream increments and the display data RAM are random at power-up: the ARM code must
   call `setIncrement(i, 1, 0)` for streams 0-34 (DSCOMM included) and clear the RAM at initialization.
 * Functions of any bank can call functions of any other bank.
+* Functions referenced only from included assembler (`jsr name`, `jmp name`) or from `asm("...")`
+  are compiled, and no `RTS` is generated after a function that ends with a jump.
 
 `misc/cdfj_sim_check.py` runs the 6507 code of the example ROM against a minimal CDFJ model (py65)
 to check bank switching, ARM calls and fast fetches. It does not replace a test in Stella.
