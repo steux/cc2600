@@ -249,6 +249,11 @@ pub fn build_cartridge(
 
     // Generate variables code
     gstate.write("cctmp                  \tds 1\n")?;
+    if gstate.uses_ccsavx {
+        // Saved copy of X while X is used as a subscript
+        gstate.write("ccsavx                 \tds 1\n")?;
+        zeropage_bytes += 1;
+    }
     for v in compiler_state.sorted_variables().iter() {
         if v.1.memory == VariableMemory::Zeropage
             && v.1.def == VariableDefinition::None
