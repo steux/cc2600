@@ -102,11 +102,41 @@ programs usually lay out their tables, and it avoids multiplying the index by th
 
 * Supported: `struct` and `typedef struct`, nested structures, array fields (in structures that are not
   arrays), arrays of structures, initializers, memory qualifiers (`const`, `superchip`, `display`,
-  `bankN`... apply to every field), `sizeof`, whole structure assignment, `extern` structures.
-* Not supported: pointers to structures (`->`): use an index; structures as function parameters or
-  return values.
-* The field variables keep readable names (`enemies__p__x`) in the assembler output, in the symbol
-  file, and in the CDFJ display data layout header.
+  `bankN`... apply to every field), `sizeof`, whole structure assignment, `extern` structures,
+  pointers to structures, structures as function parameters.
+* Not supported: structures returned by value (return a pointer).
+
+#### Pointers to structures
+
+```c
+typedef struct { unsigned char x, y; short speed; } obj_t;
+obj_t enemies[4], player;          // pool obj_t: enemies = 0..3, player = 4
+obj_t *p = &enemies[1];
+p->x = 3;                          // obj_t__x[p] = 3
+p++;                               // next structure of the pool
+*p = player;                       // copies every field
+void move(obj_t *o, unsigned char dx) { o->x += dx; }
+obj_t *find();                     // functions can return a pointer
+```
+
+The global structures of a type used through pointers are stored in one pool per type: one array
+per field, holding every structure of that type. A pointer is the 8 bits index of a structure in
+its pool, so `p->x` compiles to `LDY p` / `LDA obj_t__x,Y`. There is one pool in RAM and one in ROM:
+`const obj_t *` points to the const structures. Pointer arithmetic, comparisons, arrays of pointers,
+pointer fields (`struct node { struct node *next; }`, initialized with `&name[k]` in ROM tables) and
+`f()->field` work as in C.
+
+* A pool holds at most 256 structures. `0` is the index of the first structure of the pool: there is
+  no NULL pointer, use a flag or a sentinel structure.
+* The address of a local structure, or of a structure placed in a specific memory (`superchip`,
+  `display`, `bankN`...), can't be taken. Structures used through pointers can't have array fields.
+
+#### Structures as parameters
+
+A structure passed by value is passed field by field: `unsigned char dist(struct pos a, struct pos b)`
+becomes a function with 4 parameters, and `dist(units[i].p, boss.p)` passes the 4 fields.
+* The field variables keep readable names (`enemies__p__x`, or `obj_t__x` for a pool) in the assembler
+  output, in the symbol file, and in the CDFJ display data layout header.
 
 ### Tests
 
