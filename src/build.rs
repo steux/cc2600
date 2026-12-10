@@ -110,6 +110,18 @@ pub fn build_cartridge(
             });
         }
         maxbank = 5;
+    } else if compiler_state.context.get_macro("__CDFJ__").is_some() {
+        bankswitching_scheme = "CDFJ";
+        if superchip {
+            return Err(Error::Configuration {
+                error: "Superchip RAM is not available with CDFJ (use display data RAM)".to_string(),
+            });
+        }
+        if maxbank > 6 {
+            return Err(Error::Configuration {
+                error: "CDFJ provides at most 7 banks of 6507 code (bank0 to bank6)".to_string(),
+            });
+        }
     } else if compiler_state.context.get_macro("__3E__").is_some() {
         bankswitching_scheme = "3E";
         maxbank = ((maxbank / 8) + 1) * 8 - 1;
@@ -121,6 +133,10 @@ pub fn build_cartridge(
     let bankswitching_address: u32;
     if bankswitching_scheme == "DPC+" {
         bankswitching_address = 0x1FF6;
+    } else if bankswitching_scheme == "CDFJ" {
+        // CDFJ hotspots: $1FF5..$1FFA select banks 0..5, $1FFB selects bank 6.
+        // cc2600 bank N is CDFJ bank 6-N, so its hotspot is $1FFB - N.
+        bankswitching_address = 0x1FFB;
     } else if bankswitching_scheme != "3E" && bankswitching_scheme != "3EP" {
         if maxbank > 0 {
             bankswitching_address = match maxbank {
@@ -203,6 +219,9 @@ pub fn build_cartridge(
 
             if args.optimization_level > 0 {
                 gstate.optimize_function(f.0);
+            }
+            if bankswitching_scheme == "CDFJ" {
+                gstate.cdfj_protect_immediate_loads(f.0);
             }
             gstate.check_branches(f.0);
         }
@@ -518,11 +537,48 @@ pub fn build_cartridge(
         ))?;
     }
 
+    // Bank switching hotspot for a given cc2600 bank
+    let cdfj = bankswitching_scheme == "CDFJ";
+    let hotspot = |bank: u32| -> u32 {
+        if cdfj {
+            bankswitching_address - bank
+        } else {
+            bankswitching_address + bank
+        }
+    };
+
+    // Position of each banked function stub (same ordering as the stubs in bank 0)
+    let banked_stub_base = if !banked_functions.is_empty() {
+        0x0FEF - banked_functions.len() * 10
+    } else {
+        0
+    };
+    let mut banked_stub_index = std::collections::HashMap::<String, usize>::new();
+    for bank_ex in 1..=maxbank {
+        for f in compiler_state.sorted_functions().iter() {
+            if f.1.code.is_some() && !f.1.inline && f.1.bank == bank_ex && banked_functions.contains(f.0) {
+                let n = banked_stub_index.len();
+                banked_stub_index.insert(f.0.clone(), n);
+            }
+        }
+    }
+
     // Generate functions code
     gstate.write("\n; Functions definitions\n\tSEG CODE\n")?;
 
+    if cdfj {
+        generate_cdfj_arm_area(&mut gstate, compiler_state, maxbank, args)?;
+    }
+
     // Generate code for all banks
-    for b in 0..=maxbank {
+    // CDFJ: banks must be emitted in ascending ROM order, so cc2600 bank N
+    // (CDFJ bank 6-N) is emitted from the highest N down to bank 0.
+    let bank_order: Vec<u32> = if cdfj {
+        (0..=maxbank).rev().collect()
+    } else {
+        (0..=maxbank).collect()
+    };
+    for b in bank_order.iter().copied() {
         let mut filled = 0;
         let (bank, banksize, rorg) = if bankswitching_scheme == "3E" {
             if b == maxbank {
@@ -534,6 +590,12 @@ pub fn build_cartridge(
             (b, 0x0400, 0x1000 + (3 - (b & 3)) * 0x400)
         } else {
             (b, 0x1000, 0x1000)
+        };
+        // Offset of this bank in the ROM file
+        let bank_file_offset: usize = if cdfj {
+            (7 - b as usize) * 0x1000
+        } else {
+            (b * banksize) as usize
         };
 
         // Prelude code for each bank
@@ -552,8 +614,7 @@ pub fn build_cartridge(
         gstate.current_bank = bank;
         gstate.write(&format!(
             "\n\tORG ${:04x}\n\tRORG ${:04x}\n",
-            b * banksize,
-            rorg
+            bank_file_offset, rorg
         ))?;
 
         if superchip {
@@ -596,23 +657,28 @@ BankSwitch
 
         // Generate startup code
         if bank == 0 {
-            gstate.write(
+            gstate.write(&format!(
                 "
 Powerup
         SEI		; Set the interrupt masking flag in the processor status register.
         CLD		; Clear the BCD mode flag in the processor status register. 
         LDX #$FF	
         TXS
-
+{}
         LDA #0
 .loop	  STA $00,X	
         DEX
         CPX #$40	
         BNE .loop
         ",
-            )?;
+                if cdfj {
+                    "        STX $1FF2\t; CDFJ SETMODE: fast fetch off, digital audio off"
+                } else {
+                    ""
+                }
+            ))?;
 
-            filled += 14;
+            filled += if cdfj { 17 } else { 14 };
 
             if bankswitching_scheme == "3EP" {
                 gstate.write(
@@ -852,7 +918,9 @@ Powerup
                 ))?;
             }
         } else {
-            let end_of_memory = if !banked_functions.is_empty() {
+            let end_of_memory = if cdfj {
+                0x1e00
+            } else if !banked_functions.is_empty() {
                 0x1fef - banked_functions.len() * 10
             } else if compiler_state.variables.get("PLUSROM_API").is_some() {
                 0x1fef
@@ -866,6 +934,31 @@ Powerup
                 end_of_memory, bank
             ))?;
 
+            if cdfj {
+                // Identity table used to load constants without triggering fast fetch
+                gstate.write(&format!(
+                    "
+        IF . > $1E00
+            ECHO \"ERROR: bank {} overflows into the CDFJ identity table ($1E00)\"
+            ERR
+        ENDIF
+        ORG ${:04x}
+        RORG $1E00
+; Identity table (CDFJ_ID+n = n): constants are loaded from here, since
+; LDA #n with n <= $23 is a datastream fast fetch when fast fetch is on
+",
+                    bank,
+                    bank_file_offset + 0xE00
+                ))?;
+                for row in 0..16 {
+                    gstate.write("\thex ")?;
+                    for col in 0..16 {
+                        gstate.write(&format!("{:02x}", row * 16 + col))?;
+                    }
+                    gstate.write("\n")?;
+                }
+            }
+
             if bank == 0 {
                 if !banked_functions.is_empty() {
                     // Generate bankswitching functions code
@@ -875,7 +968,7 @@ Powerup
                         "
         ORG ${:04x}
         RORG ${:04x}",
-                        banked_function_address,
+                        bank_file_offset + banked_function_address,
                         0x1000 + banked_function_address
                     ))?;
                     for bank_ex in 1..=maxbank {
@@ -888,7 +981,7 @@ Powerup
                                 gstate.write(&format!(
                                     "
 Call{}
-        LDX ${:04x}+{}
+        LDX ${:04x}
         NOP
         NOP
         NOP
@@ -896,7 +989,8 @@ Call{}
         NOP
         NOP
         RTS",
-                                    f.0, bankswitching_address, f.1.bank
+                                    f.0,
+                                    hotspot(f.1.bank)
                                 ))?;
                             }
                         }
@@ -904,7 +998,8 @@ Call{}
                 }
             } else {
                 for f in compiler_state.sorted_functions().iter() {
-                    let address = banked_function_address;
+                    let address = banked_stub_base
+                        + 10 * banked_stub_index.get(f.0).copied().unwrap_or(0);
                     if f.1.code.is_some()
                         && !f.1.inline
                         && f.1.bank == bank
@@ -921,7 +1016,7 @@ Call{}
         JSR {}
         LDX ${:04x}
                     ",
-                            address + f.1.bank as usize * 0x1000 + 3,
+                            address + bank_file_offset + 3,
                             0x1000 + address + 3,
                             f.0,
                             bankswitching_address
@@ -979,6 +1074,20 @@ Call{}
                     bank * 0x400 + 0x3ff
                 ))?;
             }
+        } else if cdfj {
+            // $1FF0-$1FFB are CDFJ registers: only RESET and IRQ vectors are set
+            gstate.write(&format!(
+                "
+        ORG ${:04x}
+        RORG $1FFC
+
+        .word {}\t; RESET
+        .word {}\t; IRQ
+        \n",
+                bank_file_offset + 0xFFC,
+                starting_code,
+                starting_code
+            ))?;
         } else if bankswitching_scheme != "DPC+" && bankswitching_scheme != "3E" {
             gstate.write(&format!(
                 "
@@ -1160,5 +1269,137 @@ Call{}
     if args.verbose {
         println!("Generated a {} ATARI 2600 cartridge", bankswitching_scheme);
     }
+    Ok(())
+}
+
+/// Size in bytes of a variable allocated in RAM
+fn variable_ram_size(v: &cc6502::compile::Variable) -> usize {
+    if v.size > 1 {
+        let s = match v.var_type {
+            VariableType::CharPtr => 1,
+            VariableType::CharPtrPtr => 2,
+            VariableType::ShortPtr => 2,
+            _ => 1,
+        };
+        v.size * s
+    } else {
+        match v.var_type {
+            VariableType::Char => 1,
+            VariableType::Short => 2,
+            VariableType::CharPtr => 2,
+            VariableType::CharPtrPtr => 2,
+            VariableType::ShortPtr => 2,
+        }
+    }
+}
+
+fn strip_quotes(s: &str) -> String {
+    s.trim().trim_matches('"').to_string()
+}
+
+/// CDFJ cartridge prelude:
+///  - display data RAM layout (4KB shared between 6507 and ARM), exported to a
+///    C header for the ARM code
+///  - CDFJ driver (2KB, at offset 0)
+///  - ARM code (at offset $0800, up to the first 6507 bank)
+fn generate_cdfj_arm_area(
+    gstate: &mut GeneratorState,
+    compiler_state: &CompilerState,
+    maxbank: u32,
+    args: &Args,
+) -> Result<(), Error> {
+    let driver = compiler_state
+        .context
+        .get_macro("CDFJ_DRIVER")
+        .map(|s| strip_quotes(s))
+        .unwrap_or_else(|| "cdfj_driver.bin".to_string());
+    let arm_bin = compiler_state
+        .context
+        .get_macro("CDFJ_ARM_BIN")
+        .map(|s| strip_quotes(s))
+        .unwrap_or_else(|| "arm/bin/arm.bin".to_string());
+
+    // Display data layout
+    let mut header = String::from(
+        "// Display data layout generated by cc2600 - do not edit.\n\
+         // Offsets are relative to the start of CDFJ display data RAM\n\
+         // (RAM[] / 0x40000800 on the ARM side), usable with setPointer().\n\
+         #ifndef __CC2600_CDFJ_LAYOUT_H\n#define __CC2600_CDFJ_LAYOUT_H\n\n",
+    );
+    gstate.write("\n; CDFJ display data (4KB RAM shared with the ARM)\n\tSEG.U CDFJ_DISPLAYDATA\n\tORG $0000\n")?;
+    let mut offset = 0usize;
+    for v in compiler_state.sorted_variables().iter() {
+        if let VariableMemory::Display = v.1.memory {
+            if v.1.def != VariableDefinition::None {
+                return Err(Error::Configuration {
+                    error: format!(
+                        "CDFJ display data can't be initialized ({}). Initialize it from the ARM code.",
+                        v.0
+                    ),
+                });
+            }
+            let align = std::cmp::max(v.1.alignment, 1);
+            if align != 1 {
+                offset = offset.div_ceil(align) * align;
+                gstate.write(&format!("\talign {}\n", align))?;
+            }
+            let size = variable_ram_size(v.1);
+            gstate.write(&format!("{:23}\tds {}\n", v.0, size))?;
+            header.push_str(&format!(
+                "#define DD_{:<24} 0x{:04x}\n#define DD_{}_SIZE {}\n",
+                v.0, offset, v.0, size
+            ));
+            offset += size;
+        }
+    }
+    if offset > 0x1000 {
+        return Err(Error::Configuration {
+            error: format!("CDFJ display data full ({} bytes used, 4096 available)", offset),
+        });
+    }
+    header.push_str(&format!(
+        "\n#define DD_FREE                   0x{:04x} // first unused byte\n\
+         #define CC2600_6507_BANKS         {} // banks used by 6507 code\n\
+         #define CC2600_ARM_LIMIT          0x{:04x} // ARM code must end before this ROM offset\n\
+         \n#endif\n",
+        offset,
+        maxbank + 1,
+        (6 - maxbank as usize + 1) * 0x1000
+    ));
+    gstate.write("\tECHO ([$1000-.]d), \"bytes free in CDFJ display data\"\n")?;
+
+    // Export the layout for the ARM code
+    let out = std::path::Path::new(&args.output);
+    let stem = out.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
+    let header_path = out.with_file_name(format!("{}_cdfj_layout.h", stem));
+    std::fs::write(&header_path, header).map_err(|e| Error::Configuration {
+        error: format!("Can't write {}: {}", header_path.display(), e),
+    })?;
+    if args.verbose {
+        println!("CDFJ display data layout written to {}", header_path.display());
+    }
+
+    let first_6507_bank_offset = (6 - maxbank as usize + 1) * 0x1000;
+    gstate.write(&format!(
+        "
+\tSEG CODE
+\tORG $0000
+\tRORG $0000
+CDFJ_DRIVER
+\tINCBIN \"{}\"
+\tORG $0800
+\tRORG $0800
+CDFJ_ARM_CODE
+\tINCBIN \"{}\"
+CDFJ_ARM_END
+\tECHO ([${:04x}-CDFJ_ARM_END]d), \"bytes free for ARM code\"
+\tIF CDFJ_ARM_END > ${:04x}
+\t\tECHO \"ERROR: ARM code overlaps 6507 banks\"
+\t\tERR
+\tENDIF
+CDFJ_ID EQU $1E00
+",
+        driver, arm_bin, first_6507_bank_offset, first_6507_bank_offset
+    ))?;
     Ok(())
 }
