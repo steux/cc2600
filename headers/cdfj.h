@@ -9,8 +9,9 @@
 //   $0800-....   ARM code    (INCBIN of CDFJ_ARM_BIN, default "arm/bin/arm.bin")
 //   6507 banks   cc2600 bank0 = CDFJ bank 6 (power-up bank), bank1 = CDFJ bank 5,
 //                ... bank6 = CDFJ bank 0. Banks not used by 6507 code are ARM space.
-//   Each 6507 bank keeps $1E00-$1EFF for an identity table (see below) and
-//   $1FF0-$1FFB for the CDFJ registers.
+//   In each 6507 bank: power-up code (bank0 only), C code, constant pool (see
+//   below), ROM tables, then the assembler included with #include "file.asm",
+//   which can use ORG/RORG for fixed addresses. $1FF0-$1FFB are the CDFJ registers.
 //
 // Display data (4KB of RAM shared with the ARM): declare variables with the
 // `display` qualifier. They can't be initialized (do it from the ARM code) and
@@ -30,9 +31,11 @@
 // symbols below, e.g.:
 //     *GRP0 = DS0DATA;        // LDA #<DS0DATA ; STA GRP0  (fast fetch)
 // or use load(DS0DATA);
-// All other constants loaded in A are automatically compiled as
-// "LDA CDFJ_ID+n" (identity table, +1 cycle, +1 byte) so that they are never
-// mistaken for a fast fetch. Constants loaded in X or Y are not affected.
+// All other constants loaded in A are automatically compiled as a read of a
+// ROM constant pool placed after the code of the bank ("LDA CDFJ_K<bank>_<n>",
+// one byte per distinct value, +1 cycle, +1 byte) so that they are never
+// mistaken for a fast fetch. Constants loaded in X or Y are not affected: use
+// them in cycle-exact code.
 
 #ifndef __CDFJ__
 #define __CDFJ__

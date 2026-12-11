@@ -114,7 +114,8 @@ pub fn build_cartridge(
         bankswitching_scheme = "CDFJ";
         if superchip {
             return Err(Error::Configuration {
-                error: "Superchip RAM is not available with CDFJ (use display data RAM)".to_string(),
+                error: "Superchip RAM is not available with CDFJ (use display data RAM)"
+                    .to_string(),
             });
         }
         if maxbank > 6 {
@@ -216,7 +217,6 @@ pub fn build_cartridge(
             }
         }
     }
-
 
     for f in compiler_state.sorted_functions().iter() {
         if f.1.code.is_some() {
@@ -710,8 +710,8 @@ Powerup
                 )?;
                 filled += 16;
             } else {
-            gstate.write(
-                "
+                gstate.write(
+                    "
 Powerup
         SEI		; Set the interrupt masking flag in the processor status register.
         CLD		; Clear the BCD mode flag in the processor status register. 
@@ -723,9 +723,9 @@ Powerup
         CPX #$40	
         BNE .loop
         ",
-            )?;
+                )?;
 
-            filled += 14;
+                filled += 14;
             }
 
             if bankswitching_scheme == "3EP" {
@@ -751,7 +751,7 @@ Powerup
                     f.1.code.is_some()
                         && !f.1.inline
                         && f.1.bank == bank
-                        && gstate.functions_actually_in_use.get(f.0).is_some()
+                        && gstate.functions_actually_in_use.contains(f.0)
                 })
                 .map(|f| f.0.clone());
             // saves the 3 bytes of JMP main. SpaceHive needed them, its bank was full to
@@ -771,39 +771,14 @@ Powerup
 
         // CDFJ and EF: the C code comes first, then the included assembler
         if !(cdfj || ef) {
-        // Generate included assembler
-        for (i, asm) in compiler_state.included_assembler.iter().enumerate() {
-            let basm = if let Some(b) = asm.3 { b } else { 0 };
-            debug!("assembler: {} {} {}", i, bank, basm);
-            if bank == basm {
-                gstate.write(&asm.0)?;
-                let name;
-                if let Some(n) = &asm.1 {
-                    name = n.as_str();
-                } else {
-                    name = "Unknown";
-                }
-                if let Some(s) = asm.2 {
-                    filled += s as u32;
-                    if args.verbose {
-                        println!(
-                            " - Assembler {} code (filled {}/{})",
-                            name, filled, banksize
-                        );
-                    }
-                } else {
-                    let nl = asm.0.lines().count() as u32;
-                    filled += nl * 3; // 3 bytes default per line estimate.
-                    if args.verbose {
-                        println!(
-                            " - Assembler {} code (filled {}/{} - estimated)",
-                            name, filled, banksize
-                        );
-                    }
-                }
-            }
-        }
-
+            write_included_assembler(
+                &mut gstate,
+                compiler_state,
+                bank,
+                &mut filled,
+                banksize,
+                args.verbose,
+            )?;
         }
 
         // Generate functions code
@@ -992,39 +967,14 @@ Powerup
             ))?;
         }
         if cdfj || ef {
-        // Generate included assembler
-        for (i, asm) in compiler_state.included_assembler.iter().enumerate() {
-            let basm = if let Some(b) = asm.3 { b } else { 0 };
-            debug!("assembler: {} {} {}", i, bank, basm);
-            if bank == basm {
-                gstate.write(&asm.0)?;
-                let name;
-                if let Some(n) = &asm.1 {
-                    name = n.as_str();
-                } else {
-                    name = "Unknown";
-                }
-                if let Some(s) = asm.2 {
-                    filled += s as u32;
-                    if args.verbose {
-                        println!(
-                            " - Assembler {} code (filled {}/{})",
-                            name, filled, banksize
-                        );
-                    }
-                } else {
-                    let nl = asm.0.lines().count() as u32;
-                    filled += nl * 3; // 3 bytes default per line estimate.
-                    if args.verbose {
-                        println!(
-                            " - Assembler {} code (filled {}/{} - estimated)",
-                            name, filled, banksize
-                        );
-                    }
-                }
-            }
-        }
-
+            write_included_assembler(
+                &mut gstate,
+                compiler_state,
+                bank,
+                &mut filled,
+                banksize,
+                args.verbose,
+            )?;
         }
 
         // Epilogue code
@@ -1402,6 +1352,50 @@ Powerup
 }
 
 /// Size in bytes of a variable allocated in RAM
+// Writes the assembler code included in this bank (#include "file.asm") and
+// adds its size to `filled`. Called before the C code, or after it for CDFJ and EF.
+fn write_included_assembler(
+    gstate: &mut GeneratorState,
+    compiler_state: &CompilerState,
+    bank: u32,
+    filled: &mut u32,
+    banksize: u32,
+    verbose: bool,
+) -> Result<(), Error> {
+    for (i, asm) in compiler_state.included_assembler.iter().enumerate() {
+        let basm = if let Some(b) = asm.3 { b } else { 0 };
+        debug!("assembler: {} {} {}", i, bank, basm);
+        if bank == basm {
+            gstate.write(&asm.0)?;
+            let name;
+            if let Some(n) = &asm.1 {
+                name = n.as_str();
+            } else {
+                name = "Unknown";
+            }
+            if let Some(s) = asm.2 {
+                *filled += s as u32;
+                if verbose {
+                    println!(
+                        " - Assembler {} code (filled {}/{})",
+                        name, filled, banksize
+                    );
+                }
+            } else {
+                let nl = asm.0.lines().count() as u32;
+                *filled += nl * 3; // 3 bytes default per line estimate.
+                if verbose {
+                    println!(
+                        " - Assembler {} code (filled {}/{} - estimated)",
+                        name, filled, banksize
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn variable_ram_size(v: &cc6502::compile::Variable) -> usize {
     if v.size > 1 {
         let s = match v.var_type {
@@ -1487,7 +1481,10 @@ fn generate_cdfj_arm_area(
     }
     if offset > 0x1000 {
         return Err(Error::Configuration {
-            error: format!("CDFJ display data full ({} bytes used, 4096 available)", offset),
+            error: format!(
+                "CDFJ display data full ({} bytes used, 4096 available)",
+                offset
+            ),
         });
     }
     header.push_str(&format!(
@@ -1509,7 +1506,10 @@ fn generate_cdfj_arm_area(
         error: format!("Can't write {}: {}", header_path.display(), e),
     })?;
     if args.verbose {
-        println!("CDFJ display data layout written to {}", header_path.display());
+        println!(
+            "CDFJ display data layout written to {}",
+            header_path.display()
+        );
     }
 
     let first_6507_bank_offset = (6 - maxbank as usize + 1) * 0x1000;

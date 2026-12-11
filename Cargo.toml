@@ -15,5 +15,5 @@ clap = { version = "4", features = ["derive"] }
 env_logger = "0.11"
 log = "0.4"
 regex = "1"
-cc6502 = { version = ">=1.0.35", features = ["atari2600"] }
+cc6502 = { version = ">=1.0.36", features = ["atari2600"] }
 #cc6502 = { path = "../cc6502", features = ["atari2600"] }
