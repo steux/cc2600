@@ -32,9 +32,13 @@ from py65.devices.mpu6502 import MPU
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CC2600 = os.environ.get("CC2600", os.path.join(ROOT, "target", "release", "cc2600"))
 HEADERS = os.path.join(ROOT, "headers")
+# ROM size -> (first hotspot, number of banks). 4K has no bank switching
 HOTSPOTS = {4096: None, 8192: (0xFF8, 2), 16384: (0xFF6, 4), 32768: (0xFF4, 8), 65536: (0xFE0, 16)}
 
 
+# Memory map of the 2600 as the CPU core sees it: RAM, a few TIA/RIOT reads and
+# the cartridge with its hotspots. Video and sound are ignored, the tests only
+# look at the values left in RAM.
 class Bus:
     def __init__(self, rom):
         self.rom = rom

@@ -237,6 +237,7 @@ pub fn build_cartridge(
     gstate.compute_functions_actually_in_use()?;
 
     // Calls between banks: (caller bank, called function)
+    // inline functions don't count here: they get copied into the caller's bank
     let mut bank_calls = HashSet::<(u32, String)>::new();
     for f in compiler_state.sorted_functions().iter() {
         if f.1.code.is_some() {
@@ -552,6 +553,8 @@ pub fn build_cartridge(
 
     // Bank switching hotspot for a given cc2600 bank
     let cdfj = bankswitching_scheme == "CDFJ";
+    // address that selects a bank. F8/F6/F4/EF count up from the first hotspot,
+    // CDFJ counts down from $1FFB
     let hotspot = |bank: u32| -> u32 {
         if cdfj {
             bankswitching_address - bank
@@ -585,6 +588,9 @@ pub fn build_cartridge(
     }
     // EF: the stubs go below the hotspots ($1FE0-$1FEF)
     let ef = bankswitching_scheme == "EF" || bankswitching_scheme == "EFSC";
+    // all the slots sit right below the hotspots, at the same address in every bank.
+    // That's the whole trick: after the switch the CPU keeps running at the same PC,
+    // now in the other bank.
     let stubs_base = if ef { 0x0FE0 } else { 0x0FEF } - stubs.len() * 10;
 
     // Generate functions code
@@ -682,6 +688,8 @@ BankSwitch
         // Generate startup code
         if bank == 0 {
             if cdfj {
+                // fast fetch goes off before anything else: after a soft reset it could still be
+                // on, and the C code assumes it starts off
                 // CDFJ: fast fetch off first, then all of $00-$FF (TIA and RAM)
                 // is cleared, VSYNC included
                 gstate.write(
@@ -746,6 +754,8 @@ Powerup
                         && gstate.functions_actually_in_use.get(f.0).is_some()
                 })
                 .map(|f| f.0.clone());
+            // saves the 3 bytes of JMP main. SpaceHive needed them, its bank was full to
+            // the last byte
             if !(cdfj && first_function.as_deref() == Some("main")) {
                 gstate.write(
                     "
@@ -808,6 +818,7 @@ Powerup
                 gstate.write(&format!("\n{}\tSUBROUTINE\n", f.0))?;
                 gstate.write_function(f.0)?;
                 // No RTS after a final unconditional jump
+                // think of `void loop() { ...; asm("jmp MainLoop"); }`, it never returns
                 if !gstate.function_ends_with_jump(f.0) {
                     gstate.write("\tRTS\n")?;
                 }
@@ -822,6 +833,7 @@ Powerup
 
         // CDFJ: pool of constants, right after the code of the bank
         if cdfj {
+            // only the values that are actually used, in order of first use, one byte each
             if let Some(pool) = gstate.cdfj_constants.get(&bank).cloned() {
                 gstate.write(
                     "
@@ -1175,6 +1187,8 @@ Powerup
                     if superchip { "EFSC" } else { "EFEF" }
                 ))?;
             }
+            // handy when a bank is mostly hand written asm with its own reset code
+            // (bank 9 of BABY PAC is like that)
             let reset = string_macro(compiler_state, "RESET_VECTOR")
                 .unwrap_or_else(|| starting_code.to_string());
             gstate.write(&format!(
