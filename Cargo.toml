@@ -6,7 +6,6 @@ authors = ["Bruno STEUX <bruno.steux@gmail.com>"]
 license = "GPL-3.0-or-later"
 description = "a subset of C compiler for Atari 2600"
 readme = "README.md"
-homepage = "https://github.com/steux/cc2600"
 repository = "https://github.com/steux/cc2600"
 keywords = ["cli", "atari2600", "compiler", "gamedev"]
 categories = ["command-line-utilities", "game-development", "compilers"]
