@@ -28,7 +28,7 @@ cc2600 is implemented in the Rust programming language, a touch of modernity for
 
 
 - Produces DASM compatible code ([DASM](https://github.com/dasm-assembler/dasm) is required as a second stage compiler) 
-- Native Atari F4, F6 and F8, 3E (lots of RAM!), DPC and DPC+ bankswitching schemes support
+- Native Atari F4, F6 and F8, EF (64K), 3E (lots of RAM!), DPC, DPC+ and CDFJ bankswitching schemes support
 - Superchip (128 bytes of additional RAM!) support
 - Uses only 1 byte of RAM
 - load/store/strobe intrinsics allow the writing of efficient kernels.
@@ -40,11 +40,124 @@ cc2600 is implemented in the Rust programming language, a touch of modernity for
 ## Known limitations
 
 
-- The only data types supported are char (8-bit), short (16-bit) and char pointers (16-bits), and one dimensional arrays of these types.
-- Array subscripts are limited to constants, X and Y variables / registers.
+- The only data types supported are char (8-bit), short (16-bit), char pointers (16-bits), one dimensional arrays of these types, and structures of these types.
 - 16-bits arithmetics is implemented but limited to simple operations.
+- Multiplication and division are only available by a power of two (compiled as shifts; division only for unsigned values).
 - No 32-bits operations, no floating point.
-- Works with one C file. No linking provided. Use `#include "other_file.c"` to cope with this.
+- Calling a function in another bank changes X.
+
+
+## Language additions of this fork (C) 2026 JCV
+
+### Several source files
+
+    cc2600 -Iheaders -o game.bin main.c video.c sound.c
+
+Each file is preprocessed with its own macros (translation unit) and the whole program is built into
+one cartridge.
+
+* `static` global variables and functions are private to their file.
+* `extern unsigned char score;` declares a variable defined in another file.
+* A header included by several files (with the same declarations) is accepted; included assembler is
+  inserted once.
+* `#include "file.h"` also searches the directory of the including file.
+
+### Calls between any pair of banks
+
+A function of any bank can call a function of any other bank (not only from bank0). Each pair
+(caller bank, called function) uses a 10 bytes stub at the same address in every bank, below the
+bank switching hotspots. Cartridges that only call from bank0 keep exactly the same layout.
+
+### General array subscripts
+
+* Any expression can be used as a subscript: `a[i + 1]`, `t[j * 2]`, `a[b[i]]`.
+* A constant offset added to X or Y uses the indexed addressing directly: `a[X + 1]` is `LDA a+1,X`.
+* Two subscripts can be used in the same expression: `a[i] = b[j];`, `x = a[i] + b[j];`. The first one
+  uses Y (saved in `cctmp`), the second one uses X (saved in `ccsavx`, allocated only if needed).
+  Two pointers (`p[i]`, `q[j]`) can't be used in the same expression: indirect addressing only
+  exists with Y.
+* Comparisons work on subscripted values: `if (a[i] == 3)`, `while (a[i] != 0)`. The index registers
+  are restored before the branch, keeping the flags (`PHP` / `LDY cctmp` / `PLP`).
+* X and Y keep their values: `a[i] = Y;` stores Y (not `i`), and X/Y read or written in an expression
+  that uses them as subscripts refer to their saved copies.
+* Fixes: Y was not restored when the branch of `if (a[i])` was taken; the high byte of
+  `s[i] = value` (16 bits array, variable subscript) was stored at a wrong index.
+
+### Structures
+
+```c
+typedef struct { unsigned char x, y; } pos_t;
+struct obj { pos_t p; short speed; unsigned char flags; };
+
+struct obj enemies[8];
+const pos_t starts[2] = { {10, 20}, {30, 40} };   // ROM
+
+enemies[i].p.x = starts[j].x;
+enemies[3] = enemies[i];                           // copies every field
+n = sizeof(struct obj);
+```
+
+Structures are stored as one variable per field (structure of arrays): `enemies[i].p.x` is the
+variable `enemies__p__x[i]`, accessed with the 6502 indexed addressing modes. This is how 2600
+programs usually lay out their tables, and it avoids multiplying the index by the structure size.
+
+* Supported: `struct` and `typedef struct`, nested structures, array fields (in structures that are not
+  arrays), arrays of structures, initializers, memory qualifiers (`const`, `superchip`, `display`,
+  `bankN`... apply to every field), `sizeof`, whole structure assignment, `extern` structures,
+  pointers to structures (with NULL), structures as function parameters and as return values.
+
+#### Pointers to structures
+
+```c
+typedef struct { unsigned char x, y; short speed; } obj_t;
+obj_t enemies[4], player;          // pool obj_t: enemies = 1..4, player = 5 (0 is NULL)
+obj_t *p = &enemies[1];
+p->x = 3;                          // obj_t__x[p] = 3
+p++;                               // next structure of the pool
+*p = player;                       // copies every field
+void move(obj_t *o, unsigned char dx) { o->x += dx; }
+obj_t *find();                     // functions can return a pointer (or NULL)
+for (it = head; it; it = it->next) ...
+```
+
+The global structures of a type used through pointers are stored in one pool per type: one array
+per field, holding every structure of that type. A pointer is the 8 bits index of a structure in
+its pool, so `p->x` compiles to `LDY p` / `LDA obj_t__x,Y`. There is one pool in RAM and one in ROM:
+`const obj_t *` points to the const structures. Pointer arithmetic, comparisons, arrays of pointers,
+pointer fields (`struct node { struct node *next; }`, initialized with `&name[k]` in ROM tables) and
+`f()->field` work as in C.
+
+* Index 0 of every pool is reserved: it is the `NULL` pointer (`p = NULL`, `if (p)`, `!p`,
+  `p != NULL` work as in C). This costs the size of one structure per pool. A pool holds at most 255
+  structures.
+* The address of a local structure, or of a structure placed in a specific memory (`superchip`,
+  `display`, `bankN`...), can't be taken. Structures used through pointers can't have array fields.
+
+#### Structures as parameters and return values
+
+A structure passed by value is passed field by field: `unsigned char dist(struct pos a, struct pos b)`
+becomes a function with 4 parameters, and `dist(units[i].p, boss.p)` passes the 4 fields.
+
+A function returning a structure writes it to its return area, one global variable per field
+(`make__ret__x`, `make__ret__y`), that the caller reads:
+
+```c
+struct pos make(unsigned char x, unsigned char y) { struct pos r; r.x = x; r.y = y; return r; }
+cur = make(3, 4);          // make(3, 4); cur__x = make__ret__x, cur__y = make__ret__y;
+v = make(7, 8).y;
+draw(make(1, 2));          // passed by value
+```
+* The field variables keep readable names (`enemies__p__x`, or `obj_t__x` for a pool) in the assembler
+  output, in the symbol file, and in the CDFJ display data layout header.
+
+### Tests
+
+`tests/run_tests.py` compiles the programs of `tests/lang`, runs the cartridges on a 6502 core
+(py65, with F8/F6/F4/EF bank switching and Superchip RAM) and checks the values of variables
+(`// EXPECT name = value`).
+
+    pip install py65
+    cargo build --release && python3 tests/run_tests.py
 
 
 ## How to install
@@ -75,7 +188,64 @@ You can then use the stella emulator to run the binary `out.bin`, or copy it on 
 
 ### Bankswitching
 
-Bankswitching is hidden under the carpet by cc2600. Just specify `bank1` to `bank*n*` before the actual definition to locate either the data or the code into the given bank. cc2600 will compute the number of banks at compile time and will generate the cartridge according to this. Not specifying anything puts the data into bank0, which is the default starting bank. Function calls from bank to bank are allowed only from bank0 to bank*n* and from bank*n* to bank*n*. Bankswitching code is automatically inserted if necessary.
+Bankswitching is hidden under the carpet by cc2600. Just specify `bank1` to `bank*n*` before the actual definition to locate either the data or the code into the given bank. cc2600 will compute the number of banks at compile time and will generate the cartridge according to this. Not specifying anything puts the data into bank0, which is the default starting bank. Functions of any bank can call functions of any other bank (with 3E: from bank0 or within a bank). Bankswitching code is automatically inserted if necessary.
+
+#### EF bankswitching (64K)
+
+Functions or data in `bank8` to `bank15` select EF: 16 banks of 4KB switched by the hotspots
+`$1FE0-$1FEF`. With `superchip` variables the cartridge is EFSC.
+
+* The bank switching stubs go below `$1FE0`. `$1FF0-$1FFB` are left free in every bank (the 6507
+  has no NMI, so only the RESET and IRQ vectors are written), except `$1FF8-$1FFB` of bank 15,
+  which holds the `EFEF`/`EFSC` signature that emulators look for at the end of the ROM.
+* After the bank switching code (and the power-up code in bank 0), each bank holds, in this order:
+  the C functions, the ROM tables, then the assembler included in
+  that bank. The assembler comes last so that it can place code at fixed addresses with `ORG`/`RORG`
+  (file offset = bank * $1000).
+* `#define RESET_VECTOR "label"` replaces the reset entry of the banks (by default the code that
+  selects bank 0 and runs `main`). Useful when a bank written in assembler has its own reset code.
+
+#### CDFJ bankswitching (Harmony / Melody ARM coprocessor)
+
+Include `cdfj.h` to produce a 32KB CDFJ cartridge. The game logic is meant to run on the ARM (C code
+compiled with `arm-none-eabi-gcc`), while cc2600 compiles the 6507 side (kernels, calls to the ARM).
+A complete example is in `examples/cdfj` (`make` builds `build/game.bin`).
+
+Layout of the generated cartridge:
+
+| ROM offset | Content |
+|---|---|
+| `$0000-$07FF` | CDFJ driver: `INCBIN` of `CDFJ_DRIVER` (`#define CDFJ_DRIVER "file"`, default `cdfj_driver.bin`) |
+| `$0800-...` | ARM code: `INCBIN` of `CDFJ_ARM_BIN` (default `arm/bin/arm.bin`) |
+| 6507 banks | cc2600 `bank0` = CDFJ bank 6 (power-up bank) at `$7000`, `bank1` = CDFJ bank 5 at `$6000`, ... `bank6` = CDFJ bank 0 |
+
+Banks not used by 6507 code are left to the ARM code (dasm stops with an error if the ARM code is too big).
+Each 6507 bank holds, in this order: the power-up code (bank 0 only), the C functions, the constant pool
+(see fast fetch), the ROM tables, then the assembler files included with `#include "file.asm"`.
+`$1FF0-$1FFB` are the CDFJ registers. Since the C code comes before the included assembler, a kernel
+written in assembler can use `ORG`/`ALIGN` to place its code at fixed addresses after it.
+At power-up all of `$00-$FF` (TIA and RAM) is cleared and the stack pointer is `$FF`; when `main`
+is the first function of bank 0, the power-up code falls through into it.
+
+* **Display data** (4KB of RAM shared with the ARM): declare variables with the `display` qualifier.
+  They can't be initialized (do it from the ARM code) and the 6507 can't read them directly: use datastreams.
+  Their offsets are written to `<output>_cdfj_layout.h` (`DD_<name>`, `DD_<name>_SIZE`) for the ARM code.
+* **Fast fetch**: `*GRP0 = DS0DATA;` (or `load(DS0DATA);`) compiles to `LDA #<DS0DATA` and reads datastream 0.
+  Since CDFJ intercepts every `LDA #n` with n <= $23 when fast fetch is on, every other constant loaded in
+  the accumulator is compiled as `LDA CDFJ_K<bank>_<n>`, a read of a ROM constant pool placed after the
+  code of the bank (one byte per distinct value; same value, +1 cycle, +1 byte).
+  Constants loaded in X or Y are not affected, so use X/Y in cycle-exact kernels.
+* **Calling the ARM**: `CDFJ_SET_POINTER(offset)` then `*DSWRITE = ...` to pass data, `CDFJ_CALL_ARM()`
+  to run `main()` on the ARM, then `x = DSCOMM;` (fast fetch) to read results.
+* Fast fetch is off at power-up: use `CDFJ_FASTFETCH_ON()`.
+* The datastream increments and the display data RAM are random at power-up: the ARM code must
+  call `setIncrement(i, 1, 0)` for streams 0-34 (DSCOMM included) and clear the RAM at initialization.
+* Functions of any bank can call functions of any other bank.
+* Functions referenced only from included assembler (`jsr name`, `jmp name`) or from `asm("...")`
+  are compiled, and no `RTS` is generated after a function that ends with a jump.
+
+`misc/cdfj_sim_check.py` runs the 6507 code of the example ROM against a minimal CDFJ model (py65)
+to check bank switching, ARM calls and fast fetches. It does not replace a test in Stella.
 
 #### 3E bankswitching
 
@@ -92,7 +262,7 @@ DPC+ coprocessor is also supported, and opens up to 4KB of display RAM, 2B of mu
 
 ### Superchip
 
-Superchip support is automatically activated if you use the keywork `superchip` before a variable declaration. It yields 128 bytes of additionnal RAM. Note that this is not compatible with 3E, DPC and DPC+ bankswitching schemes (but 3E and DPC+ provide some RAM by other ways).
+Superchip support is automatically activated if you use the keywork `superchip` before a variable declaration. It yields 128 bytes of additionnal RAM. It works with F8, F6, F4 and EF (EFSC). Note that this is not compatible with 3E, DPC and DPC+ bankswitching schemes (but 3E and DPC+ provide some RAM by other ways).
 
 
 ### Intrinsics
