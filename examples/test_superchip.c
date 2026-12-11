@@ -1,5 +1,5 @@
 #include "vcs.h"
-superchip unsigned char color;
+superchip unsigned char color1, color2;
 unsigned char Y;
 
 #ifdef PAL
@@ -14,6 +14,7 @@ unsigned char Y;
 
 void main()
 {
+    color1 = 0;
     while(1) {
         *VBLANK = 2; // Enable VBLANK
         *VSYNC = 2; // Set VSYNC
@@ -25,7 +26,7 @@ void main()
         // Blank
         *TIM64T = ((BLANK - 3) * 76 + 13) / 64;
         // Do some logic here
-        color = 0;
+        color2 = color1;
         while (*INTIM);
         strobe(WSYNC);
         *VBLANK = 0;
@@ -34,7 +35,7 @@ void main()
         // Do some logic here
         for (Y = KERNAL + 1; Y != 0; Y--) {
             strobe(WSYNC);
-            *COLUBK = ++color;
+            *COLUBK = ++color2;
         }
         
         // Overscan
@@ -42,5 +43,6 @@ void main()
         *TIM64T = (OVERSCAN * 76 + 13) / 64;
         // Do some logic here
         while (*INTIM);
+        color1++;
     }
 }
