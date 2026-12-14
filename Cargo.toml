@@ -2,7 +2,7 @@
 name = "cc2600"
 version = "0.4.6"
 edition = "2021"
-authors = ["Bruno STEUX <bruno.steux@gmail.com>"]
+authors = ["Bruno STEUX <bruno.steux@gmail.com>", "JCV"]
 license = "GPL-3.0-or-later"
 description = "a subset of C compiler for Atari 2600"
 readme = "README.md"

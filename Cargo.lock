@@ -93,9 +93,7 @@ dependencies = [
 
 [[package]]
 name = "cc6502"
-version = "1.0.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ea2e00804a6d213c3082faf9bd4569d71727e1f66a8a3c4f5eb255367da3401"
+version = "1.0.35"
 dependencies = [
  "clap",
  "env_logger",

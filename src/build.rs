@@ -1,6 +1,7 @@
 /*
     cc2600 - a subset of C compiler for the Atari 2600
     Copyright (C) 2023-2024 Bruno STEUX
+    Copyright (C) 2026 JCV
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -72,7 +73,6 @@ pub fn build_cartridge(
 ) -> Result<(), Error> {
     let mut superchip = false;
     let mut bankswitching_scheme = "4K";
-    let mut banked_functions = HashSet::<String>::new();
     // Try to figure out what is the bankswitching method
 
     // Let's identitfy superchip
@@ -110,6 +110,19 @@ pub fn build_cartridge(
             });
         }
         maxbank = 5;
+    } else if compiler_state.context.get_macro("__CDFJ__").is_some() {
+        bankswitching_scheme = "CDFJ";
+        if superchip {
+            return Err(Error::Configuration {
+                error: "Superchip RAM is not available with CDFJ (use display data RAM)"
+                    .to_string(),
+            });
+        }
+        if maxbank > 6 {
+            return Err(Error::Configuration {
+                error: "CDFJ provides at most 7 banks of 6507 code (bank0 to bank6)".to_string(),
+            });
+        }
     } else if compiler_state.context.get_macro("__3E__").is_some() {
         bankswitching_scheme = "3E";
         maxbank = ((maxbank / 8) + 1) * 8 - 1;
@@ -121,6 +134,10 @@ pub fn build_cartridge(
     let bankswitching_address: u32;
     if bankswitching_scheme == "DPC+" {
         bankswitching_address = 0x1FF6;
+    } else if bankswitching_scheme == "CDFJ" {
+        // CDFJ hotspots: $1FF5..$1FFA select banks 0..5, $1FFB selects bank 6.
+        // cc2600 bank N is CDFJ bank 6-N, so its hotspot is $1FFB - N.
+        bankswitching_address = 0x1FFB;
     } else if bankswitching_scheme != "3E" && bankswitching_scheme != "3EP" {
         if maxbank > 0 {
             bankswitching_address = match maxbank {
@@ -143,6 +160,14 @@ pub fn build_cartridge(
                     }
                     maxbank = 7;
                     0x1FF4
+                }
+                8..=15 => {
+                    // EF (64K): hotspots $1FE0-$1FEF select banks 0-15
+                    if bankswitching_scheme == "4K" {
+                        bankswitching_scheme = if superchip { "EFSC" } else { "EF" };
+                    }
+                    maxbank = 15;
+                    0x1FE0
                 }
                 _ => {
                     return Err(Error::Unimplemented {
@@ -193,8 +218,6 @@ pub fn build_cartridge(
         }
     }
 
-    let mut banked_function_address = 0;
-
     for f in compiler_state.sorted_functions().iter() {
         if f.1.code.is_some() {
             gstate.start_function(f.0, f.1.bank);
@@ -204,20 +227,25 @@ pub fn build_cartridge(
             if args.optimization_level > 0 {
                 gstate.optimize_function(f.0);
             }
+            if bankswitching_scheme == "CDFJ" {
+                gstate.cdfj_protect_immediate_loads(f.0);
+            }
             gstate.check_branches(f.0);
         }
     }
 
     gstate.compute_functions_actually_in_use()?;
 
+    // Calls between banks: (caller bank, called function)
+    // inline functions don't count here: they get copied into the caller's bank
+    let mut bank_calls = HashSet::<(u32, String)>::new();
     for f in compiler_state.sorted_functions().iter() {
-        if f.1.code.is_some() && f.1.bank == 0 {
-            // Compute banked functions
+        if f.1.code.is_some() {
             if let Some(called_functions) = gstate.functions_call_tree.get(f.0) {
                 for i in called_functions {
                     let fx = compiler_state.functions.get(i).unwrap();
-                    if fx.bank != 0 {
-                        banked_functions.insert(i.clone());
+                    if fx.bank != f.1.bank && !fx.inline {
+                        bank_calls.insert((f.1.bank, i.clone()));
                     }
                 }
             }
@@ -230,6 +258,11 @@ pub fn build_cartridge(
 
     // Generate variables code
     gstate.write("cctmp                  \tds 1\n")?;
+    if gstate.uses_ccsavx {
+        // Saved copy of X while X is used as a subscript
+        gstate.write("ccsavx                 \tds 1\n")?;
+        zeropage_bytes += 1;
+    }
     for v in compiler_state.sorted_variables().iter() {
         if v.1.memory == VariableMemory::Zeropage
             && v.1.def == VariableDefinition::None
@@ -518,11 +551,64 @@ pub fn build_cartridge(
         ))?;
     }
 
+    // Bank switching hotspot for a given cc2600 bank
+    let cdfj = bankswitching_scheme == "CDFJ";
+    // address that selects a bank. F8/F6/F4/EF count up from the first hotspot,
+    // CDFJ counts down from $1FFB
+    let hotspot = |bank: u32| -> u32 {
+        if cdfj {
+            bankswitching_address - bank
+        } else {
+            bankswitching_address + bank
+        }
+    };
+
+    // Bank switching stubs. Each call from a bank to a function of another bank
+    // gets a 10 bytes slot at the same address in every bank, below $1FF0:
+    //   caller bank, slot+0: LDX <callee bank hotspot> ; 6 x NOP ; RTS
+    //   callee bank, slot+3: JSR function ; LDX <caller bank hotspot>
+    // Calls from bank 0 come first, so that cartridges using only bank 0 calls
+    // keep the same layout.
+    let mut stubs: Vec<(u32, String, u32)> = Vec::new(); // (caller bank, function, callee bank)
+    for caller in 0..=maxbank {
+        for bank_ex in 0..=maxbank {
+            if bank_ex == caller {
+                continue;
+            }
+            for f in compiler_state.sorted_functions().iter() {
+                if f.1.code.is_some()
+                    && !f.1.inline
+                    && f.1.bank == bank_ex
+                    && bank_calls.contains(&(caller, f.0.clone()))
+                {
+                    stubs.push((caller, f.0.clone(), bank_ex));
+                }
+            }
+        }
+    }
+    // EF: the stubs go below the hotspots ($1FE0-$1FEF)
+    let ef = bankswitching_scheme == "EF" || bankswitching_scheme == "EFSC";
+    // all the slots sit right below the hotspots, at the same address in every bank.
+    // That's the whole trick: after the switch the CPU keeps running at the same PC,
+    // now in the other bank.
+    let stubs_base = if ef { 0x0FE0 } else { 0x0FEF } - stubs.len() * 10;
+
     // Generate functions code
     gstate.write("\n; Functions definitions\n\tSEG CODE\n")?;
 
+    if cdfj {
+        generate_cdfj_arm_area(&mut gstate, compiler_state, maxbank, args)?;
+    }
+
     // Generate code for all banks
-    for b in 0..=maxbank {
+    // CDFJ: banks must be emitted in ascending ROM order, so cc2600 bank N
+    // (CDFJ bank 6-N) is emitted from the highest N down to bank 0.
+    let bank_order: Vec<u32> = if cdfj {
+        (0..=maxbank).rev().collect()
+    } else {
+        (0..=maxbank).collect()
+    };
+    for b in bank_order.iter().copied() {
         let mut filled = 0;
         let (bank, banksize, rorg) = if bankswitching_scheme == "3E" {
             if b == maxbank {
@@ -534,6 +620,12 @@ pub fn build_cartridge(
             (b, 0x0400, 0x1000 + (3 - (b & 3)) * 0x400)
         } else {
             (b, 0x1000, 0x1000)
+        };
+        // Offset of this bank in the ROM file
+        let bank_file_offset: usize = if cdfj {
+            (7 - b as usize) * 0x1000
+        } else {
+            (b * banksize) as usize
         };
 
         // Prelude code for each bank
@@ -552,8 +644,7 @@ pub fn build_cartridge(
         gstate.current_bank = bank;
         gstate.write(&format!(
             "\n\tORG ${:04x}\n\tRORG ${:04x}\n",
-            b * banksize,
-            rorg
+            bank_file_offset, rorg
         ))?;
 
         if superchip {
@@ -596,23 +687,46 @@ BankSwitch
 
         // Generate startup code
         if bank == 0 {
-            gstate.write(
-                "
+            if cdfj {
+                // fast fetch goes off before anything else: after a soft reset it could still be
+                // on, and the C code assumes it starts off
+                // CDFJ: fast fetch off first, then all of $00-$FF (TIA and RAM)
+                // is cleared, VSYNC included
+                gstate.write(
+                    "
+Powerup
+        SEI		; Set the interrupt masking flag in the processor status register.
+        CLD		; Clear the BCD mode flag in the processor status register.
+        LDX #$FF
+        STX $1FF2	; CDFJ SETMODE: fast fetch off, digital audio off
+        INX
+        TXA
+.loop	  STA $00,X
+        INX
+        BNE .loop
+        DEX
+        TXS
+        ",
+                )?;
+                filled += 16;
+            } else {
+                gstate.write(
+                    "
 Powerup
         SEI		; Set the interrupt masking flag in the processor status register.
         CLD		; Clear the BCD mode flag in the processor status register. 
         LDX #$FF	
         TXS
-
         LDA #0
 .loop	  STA $00,X	
         DEX
         CPX #$40	
         BNE .loop
         ",
-            )?;
+                )?;
 
-            filled += 14;
+                filled += 14;
+            }
 
             if bankswitching_scheme == "3EP" {
                 gstate.write(
@@ -628,48 +742,43 @@ Powerup
                 filled += 12;
             }
 
-            gstate.write(
-                "
+            // CDFJ: when main is the first function of the bank, the power up code
+            // falls into it
+            let first_function = compiler_state
+                .sorted_functions()
+                .iter()
+                .find(|f| {
+                    f.1.code.is_some()
+                        && !f.1.inline
+                        && f.1.bank == bank
+                        && gstate.functions_actually_in_use.contains(f.0)
+                })
+                .map(|f| f.0.clone());
+            // saves the 3 bytes of JMP main. SpaceHive needed them, its bank was full to
+            // the last byte
+            if !(cdfj && first_function.as_deref() == Some("main")) {
+                gstate.write(
+                    "
         JMP main
         ",
-            )?;
-            filled += 3;
+                )?;
+                filled += 3;
+            }
             if args.verbose {
                 println!(" - Powerup code : {filled}/{banksize}");
             }
         }
 
-        // Generate included assembler
-        for (i, asm) in compiler_state.included_assembler.iter().enumerate() {
-            let basm = if let Some(b) = asm.3 { b } else { 0 };
-            debug!("assembler: {} {} {}", i, bank, basm);
-            if bank == basm {
-                gstate.write(&asm.0)?;
-                let name;
-                if let Some(n) = &asm.1 {
-                    name = n.as_str();
-                } else {
-                    name = "Unknown";
-                }
-                if let Some(s) = asm.2 {
-                    filled += s as u32;
-                    if args.verbose {
-                        println!(
-                            " - Assembler {} code (filled {}/{})",
-                            name, filled, banksize
-                        );
-                    }
-                } else {
-                    let nl = asm.0.lines().count() as u32;
-                    filled += nl * 3; // 3 bytes default per line estimate.
-                    if args.verbose {
-                        println!(
-                            " - Assembler {} code (filled {}/{} - estimated)",
-                            name, filled, banksize
-                        );
-                    }
-                }
-            }
+        // CDFJ and EF: the C code comes first, then the included assembler
+        if !(cdfj || ef) {
+            write_included_assembler(
+                &mut gstate,
+                compiler_state,
+                bank,
+                &mut filled,
+                banksize,
+                args.verbose,
+            )?;
         }
 
         // Generate functions code
@@ -683,13 +792,34 @@ Powerup
 
                 gstate.write(&format!("\n{}\tSUBROUTINE\n", f.0))?;
                 gstate.write_function(f.0)?;
-                gstate.write("\tRTS\n")?;
+                // No RTS after a final unconditional jump
+                // think of `void loop() { ...; asm("jmp MainLoop"); }`, it never returns
+                if !gstate.function_ends_with_jump(f.0) {
+                    gstate.write("\tRTS\n")?;
+                }
 
                 if args.verbose {
                     let s = gstate.functions_code.get(f.0).unwrap().size_bytes() + 1;
                     filled += s;
                     println!(" - {} function (filled {}/{})", f.0, filled, banksize);
                 }
+            }
+        }
+
+        // CDFJ: pool of constants, right after the code of the bank
+        if cdfj {
+            // only the values that are actually used, in order of first use, one byte each
+            if let Some(pool) = gstate.cdfj_constants.get(&bank).cloned() {
+                gstate.write(
+                    "
+; Constants: LDA #n with n <= $23 is a datastream fast fetch when fast fetch
+; is on, so the constants loaded in A are read from here (LDA CDFJ_K<bank>_<n>)
+",
+                )?;
+                for (n, value) in pool.iter().enumerate() {
+                    gstate.write(&format!("CDFJ_K{}_{:<6}\t.byte {}\n", bank, n, value))?;
+                }
+                filled += pool.len() as u32;
             }
         }
 
@@ -819,6 +949,34 @@ Powerup
             }
         }
 
+        // CDFJ and EF: the included assembler comes last, so that it can place
+        // code at fixed addresses (ORG/RORG) after the C code and tables
+        if cdfj || ef {
+            let end_of_memory = if ef {
+                0x1fe0 - stubs.len() * 10 // EF hotspots
+            } else if stubs.is_empty() {
+                0x1ff0 // CDFJ registers
+            } else {
+                0x1fef - stubs.len() * 10
+            };
+            gstate.write(&format!(
+                "
+        ECHO ([${:04x}-.]d), \"bytes free in bank {} (C code and tables)\"
+        ",
+                end_of_memory, bank
+            ))?;
+        }
+        if cdfj || ef {
+            write_included_assembler(
+                &mut gstate,
+                compiler_state,
+                bank,
+                &mut filled,
+                banksize,
+                args.verbose,
+            )?;
+        }
+
         // Epilogue code
         if bankswitching_scheme == "3E" {
             if bank == 0 {
@@ -852,43 +1010,42 @@ Powerup
                 ))?;
             }
         } else {
-            let end_of_memory = if !banked_functions.is_empty() {
-                0x1fef - banked_functions.len() * 10
+            let end_of_memory = if cdfj && stubs.is_empty() {
+                0x1ff0 // CDFJ registers
+            } else if ef {
+                0x1fe0 - stubs.len() * 10 // EF hotspots
+            } else if !stubs.is_empty() {
+                0x1fef - stubs.len() * 10
             } else if compiler_state.variables.get("PLUSROM_API").is_some() {
                 0x1fef
             } else {
                 0x1ffa
             };
-            gstate.write(&format!(
-                "
+            // CDFJ and EF: written before the included assembler
+            if !(cdfj || ef) {
+                gstate.write(&format!(
+                    "
         ECHO ([${:04x}-.]d), \"bytes free in bank {}\"
         ",
-                end_of_memory, bank
-            ))?;
+                    end_of_memory, bank
+                ))?;
+            }
 
-            if bank == 0 {
-                if !banked_functions.is_empty() {
-                    // Generate bankswitching functions code
-                    banked_function_address = 0x0FEF - banked_functions.len() * 10;
-                    debug!("Banked function address={:04x}", banked_function_address);
+            // Bank switching stubs (in ascending address order)
+            for (index, (caller, function, callee)) in stubs.iter().enumerate() {
+                let address = stubs_base + index * 10;
+                if *caller == bank {
+                    let label = if *caller == 0 {
+                        format!("Call{}", function)
+                    } else {
+                        format!("Call{}_b{}", function, caller)
+                    };
                     gstate.write(&format!(
                         "
         ORG ${:04x}
-        RORG ${:04x}",
-                        banked_function_address,
-                        0x1000 + banked_function_address
-                    ))?;
-                    for bank_ex in 1..=maxbank {
-                        for f in compiler_state.sorted_functions().iter() {
-                            if f.1.code.is_some()
-                                && !f.1.inline
-                                && f.1.bank == bank_ex
-                                && banked_functions.contains(f.0)
-                            {
-                                gstate.write(&format!(
-                                    "
-Call{}
-        LDX ${:04x}+{}
+        RORG ${:04x}
+{}
+        LDX ${:04x}
         NOP
         NOP
         NOP
@@ -896,38 +1053,24 @@ Call{}
         NOP
         NOP
         RTS",
-                                    f.0, bankswitching_address, f.1.bank
-                                ))?;
-                            }
-                        }
-                    }
-                }
-            } else {
-                for f in compiler_state.sorted_functions().iter() {
-                    let address = banked_function_address;
-                    if f.1.code.is_some()
-                        && !f.1.inline
-                        && f.1.bank == bank
-                        && banked_functions.contains(f.0)
-                    {
-                        debug!(
-                            "#{} Banked function address={:04x}",
-                            bank, banked_function_address
-                        );
-                        gstate.write(&format!(
-                            "
+                        bank_file_offset + address,
+                        0x1000 + address,
+                        label,
+                        hotspot(*callee)
+                    ))?;
+                } else if *callee == bank {
+                    gstate.write(&format!(
+                        "
         ORG ${:04x}
         RORG ${:04x}
         JSR {}
         LDX ${:04x}
                     ",
-                            address + f.1.bank as usize * 0x1000 + 3,
-                            0x1000 + address + 3,
-                            f.0,
-                            bankswitching_address
-                        ))?;
-                        banked_function_address += 10;
-                    }
+                        bank_file_offset + address + 3,
+                        0x1000 + address + 3,
+                        function,
+                        hotspot(*caller)
+                    ))?;
                 }
             }
         }
@@ -979,6 +1122,51 @@ Call{}
                     bank * 0x400 + 0x3ff
                 ))?;
             }
+        } else if ef {
+            // EF: $1FF0-$1FFB are left free (the 6507 has no NMI), except $1FF8-$1FFB
+            // of bank 15: emulators look for the EF/EFSC signature in the last 8 bytes.
+            // RESET_VECTOR (#define RESET_VECTOR "label") replaces the default reset entry.
+            if b == maxbank {
+                gstate.write(&format!(
+                    "
+        ORG ${:04x}
+        RORG $1FF8
+        .byte \"{}\"
+",
+                    bank_file_offset + 0xFF8,
+                    if superchip { "EFSC" } else { "EFEF" }
+                ))?;
+            }
+            // handy when a bank is mostly hand written asm with its own reset code
+            // (bank 9 of BABY PAC is like that)
+            let reset = string_macro(compiler_state, "RESET_VECTOR")
+                .unwrap_or_else(|| starting_code.to_string());
+            gstate.write(&format!(
+                "
+        ORG ${:04x}
+        RORG $1FFC
+
+        .word {}\t; RESET
+        .word {}\t; IRQ
+        \n",
+                bank_file_offset + 0xFFC,
+                reset,
+                reset
+            ))?;
+        } else if cdfj {
+            // $1FF0-$1FFB are CDFJ registers: only RESET and IRQ vectors are set
+            gstate.write(&format!(
+                "
+        ORG ${:04x}
+        RORG $1FFC
+
+        .word {}\t; RESET
+        .word {}\t; IRQ
+        \n",
+                bank_file_offset + 0xFFC,
+                starting_code,
+                starting_code
+            ))?;
         } else if bankswitching_scheme != "DPC+" && bankswitching_scheme != "3E" {
             gstate.write(&format!(
                 "
@@ -1160,5 +1348,190 @@ Call{}
     if args.verbose {
         println!("Generated a {} ATARI 2600 cartridge", bankswitching_scheme);
     }
+    Ok(())
+}
+
+/// Size in bytes of a variable allocated in RAM
+// Writes the assembler code included in this bank (#include "file.asm") and
+// adds its size to `filled`. Called before the C code, or after it for CDFJ and EF.
+fn write_included_assembler(
+    gstate: &mut GeneratorState,
+    compiler_state: &CompilerState,
+    bank: u32,
+    filled: &mut u32,
+    banksize: u32,
+    verbose: bool,
+) -> Result<(), Error> {
+    for (i, asm) in compiler_state.included_assembler.iter().enumerate() {
+        let basm = if let Some(b) = asm.3 { b } else { 0 };
+        debug!("assembler: {} {} {}", i, bank, basm);
+        if bank == basm {
+            gstate.write(&asm.0)?;
+            let name;
+            if let Some(n) = &asm.1 {
+                name = n.as_str();
+            } else {
+                name = "Unknown";
+            }
+            if let Some(s) = asm.2 {
+                *filled += s as u32;
+                if verbose {
+                    println!(
+                        " - Assembler {} code (filled {}/{})",
+                        name, filled, banksize
+                    );
+                }
+            } else {
+                let nl = asm.0.lines().count() as u32;
+                *filled += nl * 3; // 3 bytes default per line estimate.
+                if verbose {
+                    println!(
+                        " - Assembler {} code (filled {}/{} - estimated)",
+                        name, filled, banksize
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn variable_ram_size(v: &cc6502::compile::Variable) -> usize {
+    if v.size > 1 {
+        let s = match v.var_type {
+            VariableType::CharPtr => 1,
+            VariableType::CharPtrPtr => 2,
+            VariableType::ShortPtr => 2,
+            _ => 1,
+        };
+        v.size * s
+    } else {
+        match v.var_type {
+            VariableType::Char => 1,
+            VariableType::Short => 2,
+            VariableType::CharPtr => 2,
+            VariableType::CharPtrPtr => 2,
+            VariableType::ShortPtr => 2,
+        }
+    }
+}
+
+/// Value of a string macro (#define NAME "value"). The preprocessor replaces
+/// string literals by @n@ placeholders, resolved here.
+fn string_macro(compiler_state: &CompilerState, name: &str) -> Option<String> {
+    let v = compiler_state.context.get_macro(name)?.trim().to_string();
+    if v.len() > 2 && v.starts_with('@') && v.ends_with('@') {
+        if let Ok(n) = v[1..v.len() - 1].parse::<usize>() {
+            if let Some(s) = compiler_state.context.literal_strings.get(n) {
+                return Some(s.clone());
+            }
+        }
+    }
+    Some(v.trim_matches('"').to_string())
+}
+
+/// CDFJ cartridge prelude:
+///  - display data RAM layout (4KB shared between 6507 and ARM), exported to a
+///    C header for the ARM code
+///  - CDFJ driver (2KB, at offset 0)
+///  - ARM code (at offset $0800, up to the first 6507 bank)
+fn generate_cdfj_arm_area(
+    gstate: &mut GeneratorState,
+    compiler_state: &CompilerState,
+    maxbank: u32,
+    args: &Args,
+) -> Result<(), Error> {
+    let driver = string_macro(compiler_state, "CDFJ_DRIVER")
+        .unwrap_or_else(|| "cdfj_driver.bin".to_string());
+    let arm_bin = string_macro(compiler_state, "CDFJ_ARM_BIN")
+        .unwrap_or_else(|| "arm/bin/arm.bin".to_string());
+
+    // Display data layout
+    let mut header = String::from(
+        "// Display data layout generated by cc2600 - do not edit.\n\
+         // Offsets are relative to the start of CDFJ display data RAM\n\
+         // (RAM[] / 0x40000800 on the ARM side), usable with setPointer().\n\
+         #ifndef __CC2600_CDFJ_LAYOUT_H\n#define __CC2600_CDFJ_LAYOUT_H\n\n",
+    );
+    gstate.write("\n; CDFJ display data (4KB RAM shared with the ARM)\n\tSEG.U CDFJ_DISPLAYDATA\n\tORG $0000\n")?;
+    let mut offset = 0usize;
+    for v in compiler_state.sorted_variables().iter() {
+        if let VariableMemory::Display = v.1.memory {
+            if v.1.def != VariableDefinition::None {
+                return Err(Error::Configuration {
+                    error: format!(
+                        "CDFJ display data can't be initialized ({}). Initialize it from the ARM code.",
+                        v.0
+                    ),
+                });
+            }
+            let align = std::cmp::max(v.1.alignment, 1);
+            if align != 1 {
+                offset = offset.div_ceil(align) * align;
+                gstate.write(&format!("\talign {}\n", align))?;
+            }
+            let size = variable_ram_size(v.1);
+            gstate.write(&format!("{:23}\tds {}\n", v.0, size))?;
+            header.push_str(&format!(
+                "#define DD_{:<24} 0x{:04x}\n#define DD_{}_SIZE {}\n",
+                v.0, offset, v.0, size
+            ));
+            offset += size;
+        }
+    }
+    if offset > 0x1000 {
+        return Err(Error::Configuration {
+            error: format!(
+                "CDFJ display data full ({} bytes used, 4096 available)",
+                offset
+            ),
+        });
+    }
+    header.push_str(&format!(
+        "\n#define DD_FREE                   0x{:04x} // first unused byte\n\
+         #define CC2600_6507_BANKS         {} // banks used by 6507 code\n\
+         #define CC2600_ARM_LIMIT          0x{:04x} // ARM code must end before this ROM offset\n\
+         \n#endif\n",
+        offset,
+        maxbank + 1,
+        (6 - maxbank as usize + 1) * 0x1000
+    ));
+    gstate.write("\tECHO ([$1000-.]d), \"bytes free in CDFJ display data\"\n")?;
+
+    // Export the layout for the ARM code
+    let out = std::path::Path::new(&args.output);
+    let stem = out.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
+    let header_path = out.with_file_name(format!("{}_cdfj_layout.h", stem));
+    std::fs::write(&header_path, header).map_err(|e| Error::Configuration {
+        error: format!("Can't write {}: {}", header_path.display(), e),
+    })?;
+    if args.verbose {
+        println!(
+            "CDFJ display data layout written to {}",
+            header_path.display()
+        );
+    }
+
+    let first_6507_bank_offset = (6 - maxbank as usize + 1) * 0x1000;
+    gstate.write(&format!(
+        "
+\tSEG CODE
+\tORG $0000
+\tRORG $0000
+CDFJ_DRIVER
+\tINCBIN \"{}\"
+\tORG $0800
+\tRORG $0800
+CDFJ_ARM_CODE
+\tINCBIN \"{}\"
+CDFJ_ARM_END
+\tECHO ([${:04x}-CDFJ_ARM_END]d), \"bytes free for ARM code\"
+\tIF CDFJ_ARM_END > ${:04x}
+\t\tECHO \"ERROR: ARM code overlaps 6507 banks\"
+\t\tERR
+\tENDIF
+",
+        driver, arm_bin, first_6507_bank_offset, first_6507_bank_offset
+    ))?;
     Ok(())
 }
