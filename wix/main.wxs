@@ -11,7 +11,7 @@
 
     <Package
         Name="cc2600"
-        Manufacturer="Bruno STEUX; JCV"
+        Manufacturer="Bruno STEUX"
         Version="$(var.Version)"
         UpgradeCode="D2026793-5A4D-4907-8F16-319B7838285E"
         Language="1033"
@@ -20,7 +20,7 @@
 
         <SummaryInformation
             Description="a subset of C compiler for Atari 2600"
-            Manufacturer="Bruno STEUX; JCV"
+            Manufacturer="Bruno STEUX"
             Keywords="Installer"
             Codepage="1252" />
 
