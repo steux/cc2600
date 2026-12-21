@@ -26,20 +26,19 @@
                       installed.
   TargetVendor      = The rustc target vendor. This is typically "pc", but Rust
                       does support other vendors, like "uwp".
-  CargoTargetBinDir = The complete path to the binary (exe). The default would
-                      be "target\release\<BINARY_NAME>.exe" where
-                      "<BINARY_NAME>" is replaced with the name of each binary
-                      target defined in the package's manifest (Cargo.toml). If
-                      a different rustc target triple is used than the host,
-                      i.e. cross-compiling, then the default path would be
-                      "target\<CARGO_TARGET>\<CARGO_PROFILE>\<BINARY_NAME>.exe",
+  CargoTargetBinDir = The complete path to the directory containing the
+                      binaries (exes) to include. The default would be
+                      "target\release\". If an explicit rustc target triple is
+                      used, i.e. cross-compiling, then the default path would
+                      be "target\<CARGO_TARGET>\<CARGO_PROFILE>",
                       where "<CARGO_TARGET>" is replaced with the "CargoTarget"
                       variable value and "<CARGO_PROFILE>" is replaced with the
-                      value from the `CargoProfile` variable.
+                      value from the "CargoProfile" variable. This can also
+                      be overridden manually with the "target-bin-dir" flag.
   CargoTargetDir    = The path to the directory for the build artifacts, i.e.
                       "target".
-  CargoProfile      = Either "debug" or `release` depending on the build
-                      profile. The default is "release".
+  CargoProfile      = The cargo profile used to build the binaries
+                      (usually "debug" or "release").
   Version           = The version for the installer. The default is the
                       "Major.Minor.Fix" semantic versioning number of the Rust
                       package.
@@ -62,8 +61,8 @@
     <Product
         Id='*'
         Name='cc2600'
-        UpgradeCode='FD284CCE-8F9A-43A1-B3A0-B5202B4D1A4E'
-        Manufacturer='Bruno STEUX'
+        UpgradeCode='D2026793-5A4D-4907-8F16-319B7838285E'
+        Manufacturer='Bruno STEUX; JCV'
         Language='1033'
         Codepage='1252'
         Version='$(var.Version)'>
@@ -71,7 +70,7 @@
         <Package Id='*'
             Keywords='Installer'
             Description='a subset of C compiler for Atari 2600'
-            Manufacturer='Bruno STEUX'
+            Manufacturer='Bruno STEUX; JCV'
             InstallerVersion='450'
             Languages='1033'
             Compressed='yes'
@@ -89,23 +88,29 @@
         <Directory Id='TARGETDIR' Name='SourceDir'>
             <Directory Id='$(var.PlatformProgramFilesFolder)' Name='PFiles'>
                 <Directory Id='APPLICATIONFOLDER' Name='cc2600'>
-                    <!--
-                      Disabling the license sidecar file in the installer is a two step process:
-
-                      1. Comment out or remove the `Component` tag along with its contents.
-                      2. Comment out or remove the `ComponentRef` tag with the "License" Id
-                         attribute value further down in this file.
-                    -->
-                    <Component Id='License' Guid='*'>
-                        <File Id='LicenseFile'
-                            Name='LICENSE'
-                            DiskId='1'
-                            Source='C:\Users\BSTEU\cc2600\LICENSE'
-                            KeyPath='yes'/>
-                    </Component>
                     
+                    <!--
+                      Enabling the license sidecar file in the installer is a four step process:
+
+                      1. Uncomment the `Component` tag and its contents.
+                      2. Change the value for the `Source` attribute in the `File` tag to a path
+                         to the file that should be included as the license sidecar file. The path
+                         can, and probably should be, relative to this file.
+                      3. Change the value for the `Name` attribute in the `File` tag to the
+                         desired name for the file when it is installed alongside the `bin` folder
+                         in the installation directory. This can be omitted if the desired name is
+                         the same as the file name.
+                      4. Uncomment the `ComponentRef` tag with the Id attribute value of "License"
+                         further down in this file.
+                    -->
+                    <!--
+                    <Component Id='License' Guid='*'>
+                        <File Id='LicenseFile' Name='ChangeMe' DiskId='1' Source='C:\Path\To\File' KeyPath='yes'/>
+                    </Component>
+                    -->
+
                     <Directory Id='Bin' Name='bin'>
-                        <Component Id='Path' Guid='F239DBA5-ACFA-47C4-81FD-9BEDC6D453FC' KeyPath='yes'>
+                        <Component Id='Path' Guid='BC95E223-F872-4136-A6E9-7B07B1E408A3' KeyPath='yes'>
                             <Environment
                                 Id='PATH'
                                 Name='PATH'
@@ -137,12 +142,13 @@
             AllowAdvertise='no'
             Display='expand'
             Absent='disallow'>
-            <!--
-              Comment out or remove the following `ComponentRef` tag to remove
-              the license sidecar file from the installer.
-            -->
-            <ComponentRef Id='License'/>
             
+            <!--
+              Uncomment the following `ComponentRef` tag to add the license
+              sidecar file to the installer.
+            -->
+            <!--<ComponentRef Id='License'/>-->
+
             <ComponentRef Id='binary0'/>
 
             <Feature
@@ -164,8 +170,8 @@
           The product icon is the graphic that appears in the Add/Remove
           Programs control panel for the application.
         -->
-	<Icon Id='ProductICO' SourceFile='misc/cc2600.ico'/>
-        <Property Id='ARPPRODUCTICON' Value='ProductICO' />
+        <!--<Icon Id='ProductICO' SourceFile='wix\Product.ico'/>-->
+        <!--<Property Id='ARPPRODUCTICON' Value='ProductICO' />-->
 
         <Property Id='ARPHELPLINK' Value='https://github.com/steux/cc2600'/>
         
@@ -177,7 +183,7 @@
 
                 1. Comment out or remove the two `Publish` tags that follow the
                    `WixVariable` tag.
-                2. Uncomment the `<WixVariable Id='WixUILicenseRtf' Value='Path\to\Eula.rft'>` tag futher down
+                2. Uncomment the `<WixVariable Id='WixUILicenseRtf' Value='Path\to\Eula.rft'>` tag further down
                 3. Replace the `Value` attribute of the `WixVariable` tag with
                    the path to a RTF file that will be used as the EULA and
                    displayed in the license agreement dialog.
